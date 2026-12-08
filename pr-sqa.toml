@@ -1,0 +1,44 @@
+[llm]
+# Model-agnostic adapter: "mock", "openai_compat", or "ollama"
+# Swap models cleanly without touching pipeline logic if a model is deprecated.
+provider = "mock"
+model = "llama3.1:8b"
+base_url = "http://localhost:11434/v1"
+temperature = 0.1
+timeout_seconds = 60
+
+[context]
+# Deterministic context gathering (pure code, no AI)
+include_call_graph = true
+call_graph_max_depth = 3
+git_history_commits = 10
+docs_paths = ["README.md", "docs"]
+telemetry_hooks = []
+
+[tests]
+# Diff-to-tests & benchmarks synthesis
+synthesize_tests = true
+synthesize_benchmarks = true
+# "auto" decides ephemeral vs permanent based on PR complexity threshold
+persistence_mode = "auto"
+complexity_threshold_lines = 80
+ephemeral_dir = ".pr-sqa/generated_tests"
+permanent_dir = "tests/generated"
+
+[runner]
+# Isolated container execution for full unit + integration suite
+mode = "local" # "docker" or "local"
+docker_image = "pr-sqa-runner:latest"
+dockerfile = "docker/Dockerfile.runner"
+unit_test_cmd = "python3 -m unittest discover -s tests"
+integration_test_cmd = "python3 -m unittest discover -s tests"
+cpu_limit = "2.0"
+memory_limit = "2g"
+timeout_seconds = 600
+
+[review]
+# Pragmatic SQA policy: pass if tests & correctness checks pass;
+# conciseness & optimization tips remain non-blocking advisory comments.
+block_on_test_failure = true
+block_on_security_critical = true
+block_on_style_or_optimization = false

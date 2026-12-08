@@ -1,0 +1,1 @@
+"""Five-stage PR SQA verification pipeline."""

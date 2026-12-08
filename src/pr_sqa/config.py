@@ -1,0 +1,126 @@
+"""Configuration loader backed by stdlib tomllib + environment variables."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass(slots=True)
+class LLMConfig:
+    provider: str = "mock"
+    model: str = "llama3.1:8b"
+    base_url: str = "http://localhost:11434/v1"
+    api_key: str = ""
+    temperature: float = 0.1
+    timeout_seconds: int = 60
+
+
+@dataclass(slots=True)
+class ContextConfig:
+    include_call_graph: bool = True
+    call_graph_max_depth: int = 3
+    git_history_commits: int = 10
+    docs_paths: list[str] = field(default_factory=lambda: ["README.md", "docs"])
+    telemetry_hooks: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class TestsConfig:
+    synthesize_tests: bool = True
+    synthesize_benchmarks: bool = True
+    persistence_mode: str = "auto"
+    complexity_threshold_lines: int = 80
+    ephemeral_dir: str = ".pr-sqa/generated_tests"
+    permanent_dir: str = "tests/generated"
+
+
+@dataclass(slots=True)
+class RunnerConfig:
+    mode: str = "local"
+    docker_image: str = "pr-sqa-runner:latest"
+    dockerfile: str = "docker/Dockerfile.runner"
+    unit_test_cmd: str = "python3 -m unittest discover -s tests"
+    integration_test_cmd: str = "python3 -m unittest discover -s tests"
+    cpu_limit: str = "2.0"
+    memory_limit: str = "2g"
+    timeout_seconds: int = 600
+
+
+@dataclass(slots=True)
+class ReviewConfig:
+    block_on_test_failure: bool = True
+    block_on_security_critical: bool = True
+    block_on_style_or_optimization: bool = False
+
+
+@dataclass(slots=True)
+class PRSqaConfig:
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    context: ContextConfig = field(default_factory=ContextConfig)
+    tests: TestsConfig = field(default_factory=TestsConfig)
+    runner: RunnerConfig = field(default_factory=RunnerConfig)
+    review: ReviewConfig = field(default_factory=ReviewConfig)
+
+
+def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig:
+    """Load configuration from TOML file (if present) and apply env overrides."""
+    target = config_path or (repo_root / "pr-sqa.toml")
+    raw: dict = {}
+    if target.exists():
+        raw = tomllib.loads(target.read_text(encoding="utf-8"))
+
+    llm_raw = raw.get("llm", {})
+    ctx_raw = raw.get("context", {})
+    tests_raw = raw.get("tests", {})
+    runner_raw = raw.get("runner", {})
+    review_raw = raw.get("review", {})
+
+    llm = LLMConfig(
+        provider=os.getenv("PR_SQA_LLM_PROVIDER", llm_raw.get("provider", "mock")),
+        model=os.getenv("PR_SQA_LLM_MODEL", llm_raw.get("model", "llama3.1:8b")),
+        base_url=os.getenv("PR_SQA_LLM_BASE_URL", llm_raw.get("base_url", "http://localhost:11434/v1")),
+        api_key=os.getenv("PR_SQA_LLM_API_KEY", llm_raw.get("api_key", "")),
+        temperature=float(llm_raw.get("temperature", 0.1)),
+        timeout_seconds=int(llm_raw.get("timeout_seconds", 60)),
+    )
+
+    context = ContextConfig(
+        include_call_graph=bool(ctx_raw.get("include_call_graph", True)),
+        call_graph_max_depth=int(ctx_raw.get("call_graph_max_depth", 3)),
+        git_history_commits=int(ctx_raw.get("git_history_commits", 10)),
+        docs_paths=list(ctx_raw.get("docs_paths", ["README.md", "docs"])),
+        telemetry_hooks=list(ctx_raw.get("telemetry_hooks", [])),
+    )
+
+    tests = TestsConfig(
+        synthesize_tests=bool(tests_raw.get("synthesize_tests", True)),
+        synthesize_benchmarks=bool(tests_raw.get("synthesize_benchmarks", True)),
+        persistence_mode=str(tests_raw.get("persistence_mode", "auto")),
+        complexity_threshold_lines=int(tests_raw.get("complexity_threshold_lines", 80)),
+        ephemeral_dir=str(tests_raw.get("ephemeral_dir", ".pr-sqa/generated_tests")),
+        permanent_dir=str(tests_raw.get("permanent_dir", "tests/generated")),
+    )
+
+    runner = RunnerConfig(
+        mode=os.getenv("PR_SQA_RUNNER_MODE", str(runner_raw.get("mode", "local"))),
+        docker_image=str(runner_raw.get("docker_image", "pr-sqa-runner:latest")),
+        dockerfile=str(runner_raw.get("dockerfile", "docker/Dockerfile.runner")),
+        unit_test_cmd=str(runner_raw.get("unit_test_cmd", "python3 -m unittest discover -s tests")),
+        integration_test_cmd=str(
+            runner_raw.get("integration_test_cmd", "python3 -m unittest discover -s tests")
+        ),
+        cpu_limit=str(runner_raw.get("cpu_limit", "2.0")),
+        memory_limit=str(runner_raw.get("memory_limit", "2g")),
+        timeout_seconds=int(runner_raw.get("timeout_seconds", 600)),
+    )
+
+    review = ReviewConfig(
+        block_on_test_failure=bool(review_raw.get("block_on_test_failure", True)),
+        block_on_security_critical=bool(review_raw.get("block_on_security_critical", True)),
+        block_on_style_or_optimization=bool(review_raw.get("block_on_style_or_optimization", False)),
+    )
+
+    return PRSqaConfig(llm=llm, context=context, tests=tests, runner=runner, review=review)

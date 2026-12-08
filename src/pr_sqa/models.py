@@ -1,0 +1,103 @@
+"""Typed data contracts passed between deterministic and AI stages."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+
+@dataclass(slots=True)
+class FileDiff:
+    path: str
+    status: Literal["added", "modified", "deleted", "renamed"]
+    added_lines: int
+    removed_lines: int
+    hunks: list[str] = field(default_factory=list)
+    changed_symbols: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class DiffBundle:
+    base_ref: str
+    head_ref: str
+    files: list[FileDiff] = field(default_factory=list)
+    raw_diff: str = ""
+
+    @property
+    def total_changed_lines(self) -> int:
+        return sum(f.added_lines + f.removed_lines for f in self.files)
+
+
+@dataclass(slots=True)
+class CallGraphImpact:
+    seed_symbols: list[str] = field(default_factory=list)
+    downstream_callers: dict[str, list[str]] = field(default_factory=dict)
+    upstream_callees: dict[str, list[str]] = field(default_factory=dict)
+    impacted_files: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ContextBundle:
+    diff: DiffBundle
+    call_graph: CallGraphImpact
+    recent_commits: list[str] = field(default_factory=list)
+    doc_snippets: dict[str, str] = field(default_factory=dict)
+    telemetry_summary: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class Finding:
+    category: Literal["validity", "security", "conciseness", "optimization", "necessity"]
+    severity: Literal["blocking", "advisory"]
+    file_path: str
+    summary: str
+    explanation: str
+    suggestion: str = ""
+    line: int | None = None
+
+
+@dataclass(slots=True)
+class AnalysisResult:
+    valid: bool
+    summary: str
+    findings: list[Finding] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class GeneratedArtifact:
+    path: str
+    kind: Literal["unit_test", "integration_test", "benchmark"]
+    persistence: Literal["ephemeral", "permanent"]
+    content: str
+    rationale: str
+
+
+@dataclass(slots=True)
+class SuiteRunResult:
+    name: str
+    command: str
+    passed: bool
+    exit_code: int
+    duration_seconds: float
+    stdout: str = ""
+    stderr: str = ""
+
+
+@dataclass(slots=True)
+class VerificationResult:
+    mode: Literal["docker", "local"]
+    suites: list[SuiteRunResult] = field(default_factory=list)
+    benchmarks: list[SuiteRunResult] = field(default_factory=list)
+
+    @property
+    def all_passed(self) -> bool:
+        return all(s.passed for s in self.suites)
+
+
+@dataclass(slots=True)
+class PRReport:
+    verdict: Literal["PASS", "CHANGES_REQUESTED"]
+    markdown: str
+    analysis: AnalysisResult
+    generated_artifacts: list[GeneratedArtifact]
+    verification: VerificationResult
