@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Force synthesized tests into the ephemeral directory (ideal for local pre-push runs).",
     )
-    run_p.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format.")
+    run_p.add_argument("--format", choices=["markdown", "json", "sarif"], default="markdown", help="Output format.")
     run_p.add_argument("--output", default=None, help="Optional file path to write report.")
     run_p.add_argument("--post-comment", action="store_true", help="Post/update report on GitHub PR.")
 
@@ -81,11 +81,12 @@ def main(argv: list[str] | None = None) -> int:
             post_comment=args.post_comment,
         )
 
-        rendered = (
-            json.dumps(dataclasses.asdict(report), indent=2)
-            if args.format == "json"
-            else report.markdown
-        )
+        if args.format == "json":
+            rendered = json.dumps(dataclasses.asdict(report), indent=2)
+        elif args.format == "sarif":
+            rendered = json.dumps(report.sarif, indent=2)
+        else:
+            rendered = report.markdown
         if args.output:
             out_path = Path(args.output)
             out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,15 +1,20 @@
 # PR SQA — Open-Source CodeRabbit Alternative
 
-A pragmatic, **deterministic-first CI/CD PR verification system** ("PR SQA") that replaces repetitive manual junior SQA checks with automated call-graph context traversal, AI diff-to-test synthesis, and containerized full-suite verification.
+A pragmatic, **deterministic-first CI/CD PR verification system** ("PR SQA") that replaces repetitive manual junior SQA checks with automated call-graph context traversal, deterministic security/hygiene scanning, AI diff-to-test synthesis, diff-line execution coverage, and containerized full-suite verification.
 
 > **New here?** Read the step-by-step **[Installation & Customer Usage Guide](docs/GUIDE.md)** to add PR SQA to any repository or deploy it for a customer team.
 
-## Philosophy
+## Why PR SQA Beats Text-Only PR Reviewers
 
-1. **System First, AI Second**: Diff parsing, AST call-graph traversal, git history, documentation lookup, telemetry hooks, container orchestration, and PR reporting are 100% deterministic code. AI is scoped strictly to reviewing the diff with context and converting changes into concrete tests/benchmarks.
-2. **Pragmatic, Not Pedantic**: If the code works, passes all tests, and introduces no critical security bugs, the PR **passes**. Conciseness and optimization ideas stay as non-blocking advisory comments.
-3. **Full Verification in Isolated Containers**: Runs synthesized PR-specific tests/benchmarks (ephemeral for small PRs, permanent for complex PRs) alongside the full unit and integration suites inside resource-bounded, network-isolated Docker containers (`--network=none`).
-4. **Model-Agnostic & Future-Proof**: Swap between self-hosted models (Ollama / vLLM) and cloud APIs (OpenAI, Anthropic, OpenAI-compatible gateways) via `pr-sqa.toml` or env vars with zero code changes.
+| Capability | Typical AI Reviewers | PR SQA |
+| --- | --- | --- |
+| **Execution Verification** | Reads diff text only | Runs full unit + integration + synthesized tests & benchmarks in isolated containers (`--network=none`) |
+| **Diff Line Coverage** | None | Measures exact % of executable added Python lines hit by tests (zero external deps via stdlib `trace`) |
+| **Static Security & Secrets** | Delegated to LLM (hallucination-prone) | Deterministic regex + AST scanner runs in milliseconds before AI is even called |
+| **Blast Radius Context** | File-local snippets | Incremental cached call graph (Python, JS/TS, Go) + impacted signatures + per-file git history + ranked docs |
+| **Self-Healing Test Synth** | N/A | Generates ephemeral or permanent tests/benchmarks and performs 1-shot repair on import/setup mistakes |
+| **Latency & Token Budget** | Sequential prompts, noisy lockfiles | Ignores lockfiles/minified files, caches call graph on disk, runs AI review & test synthesis in parallel |
+| **Noise Control** | Blocks or spams nitpicks | Working PRs **PASS**; conciseness/optimization notes stay advisory; single report updates in place; SARIF 2.1.0 export |
 
 ## Project Layout
 
@@ -27,9 +32,9 @@ pr-sqa/
 │   ├── config.py                  # TOML + env config loader
 │   ├── models.py                  # Typed stage contracts
 │   ├── templates.py               # Embedded starter templates for `pr-sqa init`
-│   ├── context/                   # Deterministic diff, AST call graph, collector
+│   ├── context/                   # Diff parser, cached call graph, static/risk engine, parallel collector
 │   ├── llm/                       # Model-agnostic LLM adapter (mock/OpenAI/Ollama/Anthropic)
-│   └── pipeline/                  # Analyzer, test synth, container runner, reporter
+│   └── pipeline/                  # Analyzer, test synth/repair, runner, diff coverage, reporter/SARIF
 └── tests/                         # Unit & end-to-end tests
 ```
 
@@ -43,11 +48,12 @@ pr-sqa doctor
 # Bootstrap PR SQA into any target repository
 pr-sqa init --repo /path/to/target-repo
 
-# Run locally against a commit range (or --head WORKING for uncommitted changes)
-pr-sqa run --base HEAD~1 --head HEAD
+# Run locally against uncommitted work (ephemeral tests) or a branch diff
+pr-sqa run --base HEAD --head WORKING --ephemeral
+pr-sqa run --base main --head HEAD --format sarif --output .pr-sqa/report.sarif
 ```
 
-Without installing, you can also run directly from source:
+Without installing, run directly from source:
 
 ```bash
 PYTHONPATH=src python3 -m pr_sqa.cli doctor
@@ -57,11 +63,4 @@ PYTHONPATH=src python3 -m pr_sqa.cli run --base HEAD~1 --head HEAD
 ## Documentation
 
 - [Installation & Customer Usage Guide](docs/GUIDE.md) — installing into existing repos, GitHub Actions setup, self-hosted vs. cloud LLM deployment, and team workflows.
-- [Architecture Overview](docs/ARCHITECTURE.md) — 5-stage pipeline design and model deprecation resilience.
-
-## Roadmap (Template Extension Points)
-
-- [ ] Multi-language call-graph extractors (tree-sitter for TypeScript, Go, Rust)
-- [ ] Container layer & test-shard caching for faster full integration sweeps
-- [ ] Benchmark baseline comparison (detect latency/memory regressions across commits)
-- [ ] Interactive PR reply handler (respond to lead comments on `@pr-sqa`)
+- [Architecture Overview](docs/ARCHITECTURE.md) — 5-stage pipeline design, deterministic engines, and model deprecation resilience.

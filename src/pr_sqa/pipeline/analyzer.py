@@ -1,4 +1,4 @@
-"""Stages 1 & 2: Diff validity/conciseness check + call-graph blast-radius analysis."""
+"""Stages 1 & 2: Token-budgeted AI analysis merged with deterministic static findings."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ _VALID_CATEGORIES = {"validity", "security", "conciseness", "optimization", "nec
 _SYSTEM_PROMPT = """You are PR SQA, a pragmatic senior engineer reviewing a pull request.
 Analyze two things:
 1) Diff validity, conciseness, and necessity (flag bugs or dead code, avoid nitpicking).
-2) Using the provided call graph, docs, git history, and telemetry context, check cross-system
-   impact, security vulnerabilities, and concrete optimization opportunities.
+2) Using the provided call graph, impacted signatures, file history, docs, telemetry, and
+   already-detected static findings, check cross-system impact, subtle security risks, and
+   concrete optimization opportunities. Do NOT repeat static findings verbatim.
 
 Return strict JSON:
 {
@@ -36,19 +37,13 @@ Style, conciseness, and optimizations MUST be severity='advisory'.
 """
 
 
-def analyze_pr(
-    ctx: ContextBundle,
-    llm: LLMProvider,
-    review_cfg: ReviewConfig,
-) -> AnalysisResult:
-    """Run AI review over deterministic diff + call-graph context."""
-    if not ctx.diff.files:
-        return AnalysisResult(valid=True, summary="No changed files detected in diff.", findings=[])
-
-    bounded_docs = {
-        k: v[:1000] for k, v in list(ctx.doc_snippets.items())[:5]
-    }
-    user_payload = {
+def _build_budgeted_payload(ctx: ContextBundle, budget_chars: int = 24000) -> str:
+    payload: dict = {
+        "risk_profile": {
+            "level": ctx.risk.level if ctx.risk else "LOW",
+            "score": ctx.risk.score if ctx.risk else 0,
+            "reasons": ctx.risk.reasons if ctx.risk else [],
+        },
         "changed_files": [
             {
                 "path": f.path,
@@ -65,30 +60,101 @@ def analyze_pr(
             "downstream_callers": ctx.call_graph.downstream_callers,
             "upstream_callees": ctx.call_graph.upstream_callees,
             "impacted_files": ctx.call_graph.impacted_files,
+            "impacted_signatures": ctx.call_graph.impacted_signatures,
         },
-        "recent_commits": ctx.recent_commits,
-        "docs": bounded_docs,
+        "already_detected_static": [
+            {"rule_id": s.rule_id, "file": s.file_path, "line": s.line, "summary": s.summary}
+            for s in ctx.static_findings
+        ],
+        "file_history": ctx.file_history,
+        "recent_commits": ctx.recent_commits[:10],
+        "docs": {k: v[:1000] for k, v in list(ctx.doc_snippets.items())[:5]},
         "telemetry": ctx.telemetry_summary,
     }
 
-    raw = llm.complete_json(_SYSTEM_PROMPT, json.dumps(user_payload))
+    encoded = json.dumps(payload)
+    if len(encoded) <= budget_chars:
+        return encoded
 
-    findings: list[Finding] = []
+    # Progressive deterministic shedding so big PRs never blow context limits or break JSON
+    payload["docs"] = {}
+    payload["recent_commits"] = payload["recent_commits"][:3]
+    payload["file_history"] = {}
+    encoded = json.dumps(payload)
+    if len(encoded) <= budget_chars:
+        return encoded
+
+    for f_entry in payload["changed_files"]:
+        f_entry["hunks"] = [h[:600] for h in f_entry["hunks"][:2]]
+    encoded = json.dumps(payload)
+    if len(encoded) <= budget_chars:
+        return encoded
+
+    for f_entry in payload["changed_files"]:
+        f_entry["hunks"] = []
+    payload["call_graph_impact"]["downstream_callers"] = {}
+    payload["call_graph_impact"]["upstream_callees"] = {}
+    return json.dumps(payload)
+
+
+def _apply_review_policy(finding: Finding, review_cfg: ReviewConfig) -> Finding:
+    severity = finding.severity
+    if (
+        finding.category in {"conciseness", "optimization", "necessity"}
+        and not review_cfg.block_on_style_or_optimization
+    ):
+        severity = "advisory"
+    if (
+        finding.category == "security"
+        and severity == "blocking"
+        and not review_cfg.block_on_security_critical
+    ):
+        severity = "advisory"
+
+    return Finding(
+        category=finding.category,
+        severity=severity,
+        file_path=finding.file_path,
+        summary=finding.summary,
+        explanation=finding.explanation,
+        suggestion=finding.suggestion,
+        line=finding.line,
+        source=finding.source,
+        rule_id=finding.rule_id,
+    )
+
+
+def analyze_pr(
+    ctx: ContextBundle,
+    llm: LLMProvider,
+    review_cfg: ReviewConfig,
+    token_budget_chars: int = 24000,
+) -> AnalysisResult:
+    """Run AI review over deterministic context and merge with static findings."""
+    merged_findings: list[Finding] = [
+        _apply_review_policy(sf, review_cfg) for sf in ctx.static_findings
+    ]
+    seen_keys = {
+        (f.file_path, f.line, f.summary.lower()) for f in merged_findings
+    }
+
+    if not ctx.diff.files:
+        return AnalysisResult(
+            valid=True,
+            summary="No changed files detected in diff.",
+            findings=merged_findings,
+        )
+
+    user_json = _build_budgeted_payload(ctx, budget_chars=token_budget_chars)
+    raw = llm.complete_json(_SYSTEM_PROMPT, user_json)
+
     for item in raw.get("findings", []):
         category = str(item.get("category", "validity")).lower()
         if category not in _VALID_CATEGORIES:
             category = "validity"
-
         severity = "blocking" if item.get("severity") == "blocking" else "advisory"
-        if (
-            category in {"conciseness", "optimization", "necessity"}
-            and not review_cfg.block_on_style_or_optimization
-        ):
-            severity = "advisory"
-        if category == "security" and severity == "blocking" and not review_cfg.block_on_security_critical:
-            severity = "advisory"
 
-        findings.append(
+        candidate = _apply_review_policy(
             Finding(
                 category=category,  # type: ignore[arg-type]
                 severity=severity,  # type: ignore[arg-type]
@@ -97,12 +163,18 @@ def analyze_pr(
                 summary=str(item.get("summary", "")),
                 explanation=str(item.get("explanation", "")),
                 suggestion=str(item.get("suggestion", "")),
-            )
+                source="ai",
+            ),
+            review_cfg,
         )
+        key = (candidate.file_path, candidate.line, candidate.summary.lower())
+        if key not in seen_keys:
+            seen_keys.add(key)
+            merged_findings.append(candidate)
 
-    has_blocking = any(f.severity == "blocking" for f in findings)
+    has_blocking = any(f.severity == "blocking" for f in merged_findings)
     return AnalysisResult(
         valid=bool(raw.get("valid", True)) and not has_blocking,
         summary=str(raw.get("summary", "Analysis complete.")),
-        findings=findings,
+        findings=merged_findings,
     )

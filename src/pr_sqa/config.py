@@ -7,6 +7,18 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DEFAULT_IGNORE_PATHS = [
+    "*.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "*.min.js",
+    "*.min.css",
+    ".pr-sqa/*",
+]
+
 
 @dataclass(slots=True)
 class LLMConfig:
@@ -22,16 +34,21 @@ class LLMConfig:
 @dataclass(slots=True)
 class ContextConfig:
     include_call_graph: bool = True
+    call_graph_cache: bool = True
     call_graph_max_depth: int = 3
     git_history_commits: int = 10
     docs_paths: list[str] = field(default_factory=lambda: ["README.md", "docs"])
     telemetry_hooks: list[str] = field(default_factory=list)
+    ignore_paths: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATHS))
+    enable_static_checks: bool = True
+    token_budget_chars: int = 24000
 
 
 @dataclass(slots=True)
 class TestsConfig:
     synthesize_tests: bool = True
     synthesize_benchmarks: bool = True
+    repair_broken_synthesized: bool = True
     persistence_mode: str = "auto"
     complexity_threshold_lines: int = 80
     ephemeral_dir: str = ".pr-sqa/generated_tests"
@@ -49,6 +66,9 @@ class RunnerConfig:
     cpu_limit: str = "2.0"
     memory_limit: str = "2g"
     timeout_seconds: int = 600
+    measure_diff_coverage: bool = True
+    benchmark_baseline_path: str = ".pr-sqa/baselines/benchmarks.json"
+    benchmark_regression_pct: float = 35.0
 
 
 @dataclass(slots=True)
@@ -56,6 +76,7 @@ class ReviewConfig:
     block_on_test_failure: bool = True
     block_on_security_critical: bool = True
     block_on_style_or_optimization: bool = False
+    post_inline_comments: bool = False
 
 
 @dataclass(slots=True)
@@ -92,15 +113,20 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
 
     context = ContextConfig(
         include_call_graph=bool(ctx_raw.get("include_call_graph", True)),
+        call_graph_cache=bool(ctx_raw.get("call_graph_cache", True)),
         call_graph_max_depth=int(ctx_raw.get("call_graph_max_depth", 3)),
         git_history_commits=int(ctx_raw.get("git_history_commits", 10)),
         docs_paths=list(ctx_raw.get("docs_paths", ["README.md", "docs"])),
         telemetry_hooks=list(ctx_raw.get("telemetry_hooks", [])),
+        ignore_paths=list(ctx_raw.get("ignore_paths", DEFAULT_IGNORE_PATHS)),
+        enable_static_checks=bool(ctx_raw.get("enable_static_checks", True)),
+        token_budget_chars=int(ctx_raw.get("token_budget_chars", 24000)),
     )
 
     tests = TestsConfig(
         synthesize_tests=bool(tests_raw.get("synthesize_tests", True)),
         synthesize_benchmarks=bool(tests_raw.get("synthesize_benchmarks", True)),
+        repair_broken_synthesized=bool(tests_raw.get("repair_broken_synthesized", True)),
         persistence_mode=str(tests_raw.get("persistence_mode", "auto")),
         complexity_threshold_lines=int(tests_raw.get("complexity_threshold_lines", 80)),
         ephemeral_dir=str(tests_raw.get("ephemeral_dir", ".pr-sqa/generated_tests")),
@@ -119,12 +145,18 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         cpu_limit=str(runner_raw.get("cpu_limit", "2.0")),
         memory_limit=str(runner_raw.get("memory_limit", "2g")),
         timeout_seconds=int(runner_raw.get("timeout_seconds", 600)),
+        measure_diff_coverage=bool(runner_raw.get("measure_diff_coverage", True)),
+        benchmark_baseline_path=str(
+            runner_raw.get("benchmark_baseline_path", ".pr-sqa/baselines/benchmarks.json")
+        ),
+        benchmark_regression_pct=float(runner_raw.get("benchmark_regression_pct", 35.0)),
     )
 
     review = ReviewConfig(
         block_on_test_failure=bool(review_raw.get("block_on_test_failure", True)),
         block_on_security_critical=bool(review_raw.get("block_on_security_critical", True)),
         block_on_style_or_optimization=bool(review_raw.get("block_on_style_or_optimization", False)),
+        post_inline_comments=bool(review_raw.get("post_inline_comments", False)),
     )
 
     return PRSqaConfig(llm=llm, context=context, tests=tests, runner=runner, review=review)

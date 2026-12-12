@@ -10,7 +10,7 @@ from typing import Literal
 
 from pr_sqa.config import TestsConfig
 from pr_sqa.llm.provider import LLMProvider
-from pr_sqa.models import ContextBundle, GeneratedArtifact
+from pr_sqa.models import ContextBundle, GeneratedArtifact, SuiteRunResult
 
 _SAFE_STEM_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _SYSTEM_PROMPT = """task: synthesize_tests
@@ -33,6 +33,14 @@ Return strict JSON:
       "content": "valid runnable python script"
     }
   ]
+}
+"""
+
+_REPAIR_PROMPT = """task: repair_test
+Fix the import or setup error in this synthesized Python unittest file without weakening assertions.
+Return strict JSON:
+{
+  "content": "valid runnable python unittest code"
 }
 """
 
@@ -81,6 +89,7 @@ def synthesize_tests(
     user_payload = {
         "changed_files": [f.path for f in ctx.diff.files],
         "impacted_files": ctx.call_graph.impacted_files,
+        "impacted_signatures": ctx.call_graph.impacted_signatures,
         "raw_diff": ctx.diff.raw_diff[:12000],
         "synthesize_benchmarks": cfg.synthesize_benchmarks,
     }
@@ -122,3 +131,45 @@ def synthesize_tests(
         )
 
     return artifacts
+
+
+def repair_synthesized_tests(
+    repo_root: Path,
+    artifacts: list[GeneratedArtifact],
+    failed_suite: SuiteRunResult,
+    llm: LLMProvider,
+) -> bool:
+    """Attempt a 1-shot repair when synthesized tests fail due to import/setup errors."""
+    error_text = f"{failed_suite.stderr}\n{failed_suite.stdout}"
+    setup_errors = ("ImportError", "ModuleNotFoundError", "NameError", "SyntaxError")
+    if not any(err in error_text for err in setup_errors):
+        return False
+
+    repaired_any = False
+    for art in artifacts:
+        if art.kind not in {"unit_test", "integration_test"}:
+            continue
+        payload = {
+            "path": art.path,
+            "current_content": art.content,
+            "traceback": error_text[-2500:],
+        }
+        try:
+            raw = llm.complete_json(_REPAIR_PROMPT, json.dumps(payload))
+        except Exception:
+            continue
+        candidate = str(raw.get("content", "")).strip()
+        if not candidate:
+            continue
+        try:
+            ast.parse(candidate)
+        except SyntaxError:
+            continue
+
+        dest = repo_root / art.path
+        normalized = candidate + "\n"
+        dest.write_text(normalized, encoding="utf-8")
+        art.content = normalized
+        repaired_any = True
+
+    return repaired_any

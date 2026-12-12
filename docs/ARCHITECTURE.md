@@ -3,16 +3,17 @@
 ## Core Design Principle: Deterministic System First, AI Only Where Needed
 
 Most of the pipeline is **pure deterministic code (no AI)**:
-- Git diff parsing (merge-base `...`, fallback `..`, and `WORKING` tree diffs) & symbol extraction (`pr_sqa.context.diff_parser`)
-- Static AST call-graph indexing & cycle-safe BFS blast-radius traversal (`pr_sqa.context.call_graph`)
-- Docs, commit history, and telemetry hook collection (`pr_sqa.context.collector`)
+- Git diff parsing (merge-base `...`, fallback `..`, `WORKING` tree diffs, added line numbers, ignore patterns) (`pr_sqa.context.diff_parser`)
+- Cached multi-language call-graph indexing (Python AST + JS/TS + Go) & cycle-safe BFS blast-radius traversal with impacted contract signatures (`pr_sqa.context.call_graph`)
+- Secret/security sink scanning, Python AST hygiene checks, and deterministic PR risk scoring (`pr_sqa.context.static_checks`)
+- Parallel collection of per-file git history, keyword-ranked doc snippets, and telemetry hooks (`pr_sqa.context.collector`)
 - Ephemeral vs. permanent test persistence decision & Python syntax validation (`pr_sqa.pipeline.test_synth`)
-- Isolated Docker execution (`--network=none`, CPU/RAM/timeout bounds) or local test execution (`pr_sqa.pipeline.runner`)
-- Non-blocking verdict enforcement, benchmark reporting, failure details, and idempotent GitHub PR comment upserts (`pr_sqa.pipeline.reporter`)
+- Isolated Docker execution (`--network=none`, CPU/RAM/timeout bounds), stdlib `trace` diff-line execution coverage (`pr_sqa.pipeline.coverage_tracker`), and benchmark baseline comparison (`pr_sqa.pipeline.runner`)
+- Non-blocking verdict enforcement, SARIF 2.1.0 export, optional inline diff review annotations, and idempotent GitHub PR comment upserts (`pr_sqa.pipeline.reporter`)
 
-**AI is isolated behind `pr_sqa.llm.provider.LLMProvider`** for exactly two tasks:
-1. Analyzing the diff + call-graph + docs + telemetry context for validity, conciseness, necessity, security risks, and optimizations (`analyzer.py`).
-2. Converting the diff + impacted symbols into targeted unit/integration tests and micro-benchmarks (`test_synth.py`).
+**AI is isolated behind `pr_sqa.llm.provider.LLMProvider`** and runs **in parallel** for exactly two tasks:
+1. Token-budgeted diff + blast-radius + static-context analysis (`analyzer.py`).
+2. Converting the diff + impacted symbols/signatures into targeted unit/integration tests and micro-benchmarks, with optional 1-shot setup/import repair (`test_synth.py`).
 
 ## 5-Stage Pipeline
 
@@ -20,35 +21,33 @@ Most of the pipeline is **pure deterministic code (no AI)**:
 PR opened / updated
    │
    ▼
-[Deterministic] Context Collector
-   ├─ git diff --unified=3 (base...head / WORKING)
-   ├─ AST Call-Graph traversal (callers & callees up to depth N)
-   ├─ Recent git commits & bounded doc snippets
-   └─ Optional telemetry hooks
+[Deterministic — Parallel] Context & Static Engine
+   ├─ git diff --unified=3 (base...head / WORKING, ignore lockfiles/assets)
+   ├─ Incremental cached call-graph traversal (Python, JS/TS, Go + signatures)
+   ├─ Deterministic secret, security-sink & AST hygiene checks + Risk Score (0-100)
+   └─ Per-file commit history, relevance-ranked docs & telemetry hooks
+   │
+   ├──────────────────────────────┐
+   ▼                              ▼
+[AI — Parallel Stage 1/2]      [AI — Parallel Stage 3a]
+Diff & Blast-Radius Analyzer   Diff-to-Test & Benchmark Synthesizer
+├─ Token-budgeted context      ├─ AST syntax validation + filename sanitization
+└─ Merges & deduplicates       └─ Small PR -> ephemeral (.pr-sqa/generated_tests)
+   with static findings           Complex PR -> permanent (tests/generated)
+   │                              │
+   └──────────────┬───────────────┘
+                  ▼
+[Deterministic — Stage 3b] Verification & Measurement Engine
+   ├─ Full unit + integration suites (Docker `--network=none` or local)
+   ├─ Synthesized PR tests (with optional 1-shot import/setup repair)
+   ├─ Micro-benchmarks + baseline regression detection
+   └─ Diff-line execution coverage % via Python stdlib `trace`
    │
    ▼
-[AI - Stage 1 & 2] Diff & Blast-Radius Analyzer
-   ├─ Validity, conciseness, necessity
-   └─ Cross-system impact, vulnerabilities, optimizations
-   │
-   ▼
-[AI - Stage 3a] Diff-to-Test & Benchmark Synthesizer
-   ├─ AST syntax check + filename sanitization
-   └─ Small PR -> ephemeral (.pr-sqa/generated_tests)
-      Complex PR -> permanent (tests/generated)
-   │
-   ▼
-[Deterministic - Stage 3b] Containerized Test Runner
-   ├─ Full unit suite + full integration suite (architecture-agnostic)
-   ├─ Synthesized PR tests & micro-benchmarks
-   └─ Network-isolated container (`--network=none`) + CPU/RAM/timeout caps
-   │
-   ▼
-[Deterministic - Stage 4 & 5] Pragmatic PR Report -> Lead Decision
-   ├─ PASS if valid & tests pass
-   ├─ Conciseness / optimization notes stay non-blocking advisory comments
-   ├─ Single comment updated in place (`<!-- pr-sqa-report -->`)
-   └─ Lead merges or comments back to developer / agent
+[Deterministic — Stage 4 & 5] Pragmatic PR Report / SARIF -> Lead Decision
+   ├─ PASS if valid & tests pass (conciseness/optimizations stay advisory)
+   ├─ Single comment updated in place (`<!-- pr-sqa-report -->`) + optional inline annotations
+   └─ Lead merges or directs developer / coding agent
 ```
 
 ## Model Deprecation Resilience

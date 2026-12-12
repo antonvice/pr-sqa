@@ -15,15 +15,19 @@ max_retries = 1
 [context]
 # Deterministic context gathering (pure code, no AI)
 include_call_graph = true
+call_graph_cache = true
 call_graph_max_depth = 3
 git_history_commits = 10
 docs_paths = ["README.md", "docs"]
 telemetry_hooks = []
+enable_static_checks = true
+token_budget_chars = 24000
 
 [tests]
 # Diff-to-tests & benchmarks synthesis
 synthesize_tests = true
 synthesize_benchmarks = true
+repair_broken_synthesized = true
 # "auto" decides ephemeral vs permanent based on PR complexity threshold
 persistence_mode = "auto"
 complexity_threshold_lines = 80
@@ -41,6 +45,9 @@ integration_test_cmd = "{integration_test_cmd}"
 cpu_limit = "2.0"
 memory_limit = "2g"
 timeout_seconds = 600
+measure_diff_coverage = true
+benchmark_baseline_path = ".pr-sqa/baselines/benchmarks.json"
+benchmark_regression_pct = 35.0
 
 [review]
 # Pragmatic SQA policy: pass if tests & correctness checks pass;
@@ -48,6 +55,7 @@ timeout_seconds = 600
 block_on_test_failure = true
 block_on_security_critical = true
 block_on_style_or_optimization = false
+post_inline_comments = false
 """
 
 CUSTOMER_WORKFLOW_YML = """name: PR SQA Verification

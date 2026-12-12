@@ -1,4 +1,4 @@
-"""Stage 4: Pragmatic PR comment formatter and idempotent GitHub publisher."""
+"""Stage 4: Pragmatic PR comment formatter, SARIF 2.1.0 exporter, and idempotent GitHub publisher."""
 
 from __future__ import annotations
 
@@ -9,10 +9,13 @@ import urllib.error
 import urllib.request
 from typing import Literal
 
+from pr_sqa import __version__
 from pr_sqa.config import ReviewConfig
 from pr_sqa.models import (
     AnalysisResult,
     ContextBundle,
+    DiffBundle,
+    Finding,
     GeneratedArtifact,
     PRReport,
     SuiteRunResult,
@@ -20,6 +23,58 @@ from pr_sqa.models import (
 )
 
 REPORT_MARKER = "<!-- pr-sqa-report -->"
+
+
+def build_sarif(analysis: AnalysisResult) -> dict:
+    """Export findings in SARIF 2.1.0 format for GitHub Code Scanning & IDE integration."""
+    rules: dict[str, dict] = {}
+    results: list[dict] = []
+
+    for f in analysis.findings:
+        rule_id = f.rule_id or f"AI-{f.category.upper()}"
+        if rule_id not in rules:
+            rules[rule_id] = {
+                "id": rule_id,
+                "name": f.summary or rule_id,
+                "shortDescription": {"text": f.summary or rule_id},
+                "defaultConfiguration": {
+                    "level": "error" if f.severity == "blocking" else "note"
+                },
+            }
+
+        loc: dict = {"physicalLocation": {"artifactLocation": {"uri": f.file_path}}}
+        if f.line and f.line > 0:
+            loc["physicalLocation"]["region"] = {"startLine": f.line}
+
+        msg = f.explanation
+        if f.suggestion:
+            msg = f"{msg} Suggestion: {f.suggestion}"
+
+        results.append(
+            {
+                "ruleId": rule_id,
+                "level": "error" if f.severity == "blocking" else "note",
+                "message": {"text": msg},
+                "locations": [loc],
+            }
+        )
+
+    return {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "pr-sqa",
+                        "version": __version__,
+                        "rules": list(rules.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
 
 
 def build_report(
@@ -40,19 +95,33 @@ def build_report(
 
     added_total = sum(f.added_lines for f in ctx.diff.files)
     removed_total = sum(f.removed_lines for f in ctx.diff.files)
+    risk_str = f"{ctx.risk.level} ({ctx.risk.score}/100)" if ctx.risk else "LOW"
 
     lines: list[str] = [
         REPORT_MARKER,
         f"## PR SQA Report — **{verdict}**",
         "",
         f"**Summary:** {analysis.summary}",
-        f"**Changed files:** {len(ctx.diff.files)} (`+{added_total}` / `-{removed_total}` lines)",
-        f"**Call-graph blast radius:** {len(ctx.call_graph.impacted_files)} impacted file(s)",
-        "",
-        "### Verification Suites",
-        "| Suite | Mode | Status | Duration |",
-        "| --- | --- | --- | --- |",
+        f"**Risk profile:** `{risk_str}` | **Diff:** {len(ctx.diff.files)} file(s) (`+{added_total}` / `-{removed_total}` lines) | **Blast radius:** {len(ctx.call_graph.impacted_files)} impacted file(s)",
     ]
+
+    if verification.coverage is not None:
+        cov = verification.coverage
+        lines.append(
+            f"**Diff line coverage:** `{cov.covered_lines}/{cov.total_executable_lines}` executable added lines (`{cov.coverage_pct}%`)"
+        )
+
+    if ctx.risk and ctx.risk.reasons:
+        lines.append(f"**Risk signals:** {'; '.join(ctx.risk.reasons)}")
+
+    lines.extend(
+        [
+            "",
+            "### Verification Suites",
+            "| Suite | Mode | Status | Duration |",
+            "| --- | --- | --- | --- |",
+        ]
+    )
 
     for suite in verification.suites:
         badge = "PASS" if suite.passed else f"FAIL (exit {suite.exit_code})"
@@ -69,13 +138,23 @@ def build_report(
             [
                 "",
                 "### Benchmarks",
-                "| Benchmark | Mode | Status | Duration |",
-                "| --- | --- | --- | --- |",
+                "| Benchmark | Mode | Status | Duration | Baseline Delta |",
+                "| --- | --- | --- | --- | --- |",
             ]
         )
         for bench in verification.benchmarks:
             badge = "OK" if bench.passed else f"FAIL (exit {bench.exit_code})"
-            lines.append(f"| `{bench.name}` | `{verification.mode}` | {badge} | {bench.duration_seconds}s |")
+            delta = bench.regression_note or "-"
+            lines.append(
+                f"| `{bench.name}` | `{verification.mode}` | {badge} | {bench.duration_seconds}s | {delta} |"
+            )
+
+    if verification.coverage and verification.coverage.uncovered_by_file:
+        lines.extend(["", "### Uncovered Added Lines"])
+        for rel_path, missed in verification.coverage.uncovered_by_file.items():
+            preview = ", ".join(str(n) for n in missed[:15])
+            suffix = "..." if len(missed) > 15 else ""
+            lines.append(f"- `{rel_path}`: lines {preview}{suffix}")
 
     if artifacts:
         lines.extend(["", "### Synthesized Tests & Benchmarks"])
@@ -85,18 +164,12 @@ def build_report(
     if blocking_findings:
         lines.extend(["", "### Blocking Issues"])
         for f in blocking_findings:
-            loc = f"{f.file_path}:{f.line}" if f.line else f.file_path
-            lines.append(f"- **[{f.category.upper()}] `{loc}` — {f.summary}**: {f.explanation}")
-            if f.suggestion:
-                lines.append(f"  - *Fix:* {f.suggestion}")
+            lines.extend(_format_finding(f, prefix="Fix"))
 
     if advisory_findings:
         lines.extend(["", "### Non-Blocking Suggestions (Conciseness & Optimization)"])
         for f in advisory_findings:
-            loc = f"{f.file_path}:{f.line}" if f.line else f.file_path
-            lines.append(f"- **[{f.category}] `{loc}` — {f.summary}**: {f.explanation}")
-            if f.suggestion:
-                lines.append(f"  - *Idea:* {f.suggestion}")
+            lines.extend(_format_finding(f, prefix="Idea"))
 
     return PRReport(
         verdict=verdict,
@@ -104,7 +177,18 @@ def build_report(
         analysis=analysis,
         generated_artifacts=artifacts,
         verification=verification,
+        risk=ctx.risk,
+        sarif=build_sarif(analysis),
     )
+
+
+def _format_finding(f: Finding, prefix: str) -> list[str]:
+    loc = f"{f.file_path}:{f.line}" if f.line else f.file_path
+    src_badge = f"static:{f.rule_id}" if f.source == "static" and f.rule_id else f.source
+    out = [f"- **[{f.category.upper()}] (`{src_badge}`) `{loc}` — {f.summary}**: {f.explanation}"]
+    if f.suggestion:
+        out.append(f"  - *{prefix}:* {f.suggestion}")
+    return out
 
 
 def _render_failure_details(suite: SuiteRunResult) -> list[str]:
@@ -159,6 +243,62 @@ def publish_github_comment(markdown: str) -> bool:
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
         print(f"Warning: failed to publish GitHub PR comment ({exc.code}): {detail}", file=sys.stderr)
+        return False
+
+
+def publish_github_inline_comments(report: PRReport, diff: DiffBundle) -> bool:
+    """Post inline review comments only for findings anchored to added diff lines."""
+    token = os.getenv("GITHUB_TOKEN", "")
+    repo = os.getenv("GITHUB_REPOSITORY", "")
+    pr_number = os.getenv("PR_NUMBER", "")
+    if not (token and repo and pr_number):
+        return False
+
+    added_by_file = {f.path: set(f.added_line_numbers) for f in diff.files}
+    inline_comments: list[dict] = []
+    for finding in report.analysis.findings:
+        if finding.line is None:
+            continue
+        if finding.line not in added_by_file.get(finding.file_path, set()):
+            continue
+        body = f"**[{finding.category}] {finding.summary}**\n\n{finding.explanation}"
+        if finding.suggestion:
+            body += f"\n\n*Suggestion:* {finding.suggestion}"
+        inline_comments.append(
+            {
+                "path": finding.file_path,
+                "line": finding.line,
+                "side": "RIGHT",
+                "body": body,
+            }
+        )
+
+    if not inline_comments:
+        return True
+
+    url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews"
+    payload = {
+        "event": "COMMENT",
+        "body": "PR SQA inline annotations (non-blocking unless noted in summary).",
+        "comments": inline_comments[:20],
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        print(f"Warning: failed to post inline review comments ({exc.code}): {detail}", file=sys.stderr)
         return False
 
 

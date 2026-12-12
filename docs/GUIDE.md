@@ -83,15 +83,19 @@ max_retries = 1
 
 [context]
 include_call_graph = true
+call_graph_cache = true
 call_graph_max_depth = 3
 git_history_commits = 10
 docs_paths = ["README.md", "docs"]
 # Optional deterministic shell commands returning telemetry/metrics context
 telemetry_hooks = []
+enable_static_checks = true
+token_budget_chars = 24000
 
 [tests]
 synthesize_tests = true
 synthesize_benchmarks = true
+repair_broken_synthesized = true
 # "auto" -> ephemeral (.pr-sqa/generated_tests) for small PRs,
 #           permanent (tests/generated) when changed lines >= threshold
 persistence_mode = "auto"
@@ -109,11 +113,15 @@ integration_test_cmd = "pytest -m integration"
 cpu_limit = "2.0"
 memory_limit = "2g"
 timeout_seconds = 600
+measure_diff_coverage = true
+benchmark_baseline_path = ".pr-sqa/baselines/benchmarks.json"
+benchmark_regression_pct = 35.0
 
 [review]
 block_on_test_failure = true
 block_on_security_critical = true
 block_on_style_or_optimization = false
+post_inline_comments = false
 ```
 
 ### Step 5: Configure GitHub Actions Variables & Secrets
@@ -140,8 +148,9 @@ pr-sqa run --base main --head HEAD
 # Check uncommitted local changes before committing (ephemeral tests only)
 pr-sqa run --base HEAD --head WORKING --ephemeral
 
-# Override provider/mode on the fly and save JSON report
+# Override provider/mode on the fly and save JSON or SARIF 2.1.0 report
 pr-sqa run --base main --head HEAD --provider ollama --model llama3.1:8b --format json --output .pr-sqa/report.json
+pr-sqa run --base main --head HEAD --format sarif --output .pr-sqa/report.sarif
 ```
 
 ---
@@ -174,19 +183,19 @@ docker build -t pr-sqa-runner:latest -f docker/Dockerfile.runner .
 
 When a developer opens or updates a Pull Request:
 
-1. **Deterministic Context Gathering runs first (no AI):**
-   - Extracts changed files, hunks, and symbols from `git diff`.
-   - Traverses the static AST call graph to find upstream callees and downstream callers (blast radius).
-   - Loads recent commit messages, relevant docs, and any configured telemetry hooks.
-2. **AI Diff & Blast-Radius Analysis:**
-   - Checks code validity, conciseness, necessity, cross-system impact, security risks, and performance optimization ideas.
-3. **Diff-to-Test & Benchmark Synthesis:**
-   - Generates targeted tests (and micro-benchmarks when enabled).
-   - Small diffs store tests ephemerally in `.pr-sqa/generated_tests/`; complex diffs (`>= complexity_threshold_lines`) write permanent tests into `tests/generated/` for review.
-4. **Full Verification Sweep:**
-   - Executes all unit tests, integration tests, synthesized PR tests, and benchmarks inside the configured runner (`docker` or `local`) with bounded CPU, RAM, and timeouts.
-5. **One Updatable PR Comment for the Tech Lead:**
-   - Re-pushes update the existing `<!-- pr-sqa-report -->` comment in place rather than spamming the PR thread.
+1. **Deterministic Engine runs first (zero AI):**
+   - Extracts changed files, hunks, symbols, and added line numbers from `git diff` (ignoring lockfiles and minified assets).
+   - Traverses the cached multi-language call graph (Python, JS/TS, Go) to compute blast radius and impacted signatures.
+   - Runs built-in static secret/security-sink and AST hygiene scanners and scores PR risk (`LOW` / `MEDIUM` / `HIGH`).
+   - Loads per-file commit history, relevance-ranked docs, and configured telemetry hooks.
+2. **Parallel AI Analysis & Test Synthesis:**
+   - Analyzes diff validity, conciseness, cross-system impact, and optimization ideas (merging without duplicating static checks).
+   - Generates targeted tests (with optional 1-shot setup/import repair) and micro-benchmarks (`ephemeral` vs. `permanent`).
+3. **Full Verification & Measurement Sweep:**
+   - Executes unit tests, integration tests, synthesized tests, and benchmarks inside the configured runner (`docker` or `local`) with CPU/RAM/timeout bounds.
+   - Measures **Diff Line Coverage %** on added Python code and compares benchmark duration against recorded baselines.
+4. **One Updatable PR Comment + Optional Inline Annotations:**
+   - Re-pushes update the existing `<!-- pr-sqa-report -->` comment in place rather than spamming the PR thread, and optionally export SARIF 2.1.0.
 
 #### Reading the Verdict
 

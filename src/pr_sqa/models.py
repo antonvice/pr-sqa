@@ -14,6 +14,7 @@ class FileDiff:
     removed_lines: int
     hunks: list[str] = field(default_factory=list)
     changed_symbols: list[str] = field(default_factory=list)
+    added_line_numbers: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -34,15 +35,7 @@ class CallGraphImpact:
     downstream_callers: dict[str, list[str]] = field(default_factory=dict)
     upstream_callees: dict[str, list[str]] = field(default_factory=dict)
     impacted_files: list[str] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class ContextBundle:
-    diff: DiffBundle
-    call_graph: CallGraphImpact
-    recent_commits: list[str] = field(default_factory=list)
-    doc_snippets: dict[str, str] = field(default_factory=dict)
-    telemetry_summary: dict[str, str] = field(default_factory=dict)
+    impacted_signatures: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -54,6 +47,27 @@ class Finding:
     explanation: str
     suggestion: str = ""
     line: int | None = None
+    source: Literal["ai", "static"] = "ai"
+    rule_id: str = ""
+
+
+@dataclass(slots=True)
+class RiskAssessment:
+    level: Literal["LOW", "MEDIUM", "HIGH"]
+    score: int
+    reasons: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ContextBundle:
+    diff: DiffBundle
+    call_graph: CallGraphImpact
+    recent_commits: list[str] = field(default_factory=list)
+    file_history: dict[str, list[str]] = field(default_factory=dict)
+    doc_snippets: dict[str, str] = field(default_factory=dict)
+    telemetry_summary: dict[str, str] = field(default_factory=dict)
+    static_findings: list[Finding] = field(default_factory=list)
+    risk: RiskAssessment | None = None
 
 
 @dataclass(slots=True)
@@ -73,6 +87,14 @@ class GeneratedArtifact:
 
 
 @dataclass(slots=True)
+class DiffCoverage:
+    covered_lines: int
+    total_executable_lines: int
+    coverage_pct: float
+    uncovered_by_file: dict[str, list[int]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class SuiteRunResult:
     name: str
     command: str
@@ -81,6 +103,7 @@ class SuiteRunResult:
     duration_seconds: float
     stdout: str = ""
     stderr: str = ""
+    regression_note: str = ""
 
 
 @dataclass(slots=True)
@@ -88,6 +111,7 @@ class VerificationResult:
     mode: Literal["docker", "local"]
     suites: list[SuiteRunResult] = field(default_factory=list)
     benchmarks: list[SuiteRunResult] = field(default_factory=list)
+    coverage: DiffCoverage | None = None
 
     @property
     def all_passed(self) -> bool:
@@ -101,3 +125,5 @@ class PRReport:
     analysis: AnalysisResult
     generated_artifacts: list[GeneratedArtifact]
     verification: VerificationResult
+    risk: RiskAssessment | None = None
+    sarif: dict = field(default_factory=dict)
