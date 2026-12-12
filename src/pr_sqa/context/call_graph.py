@@ -8,6 +8,21 @@ from pathlib import Path
 
 from pr_sqa.models import CallGraphImpact
 
+_DEFAULT_IGNORED_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pr-sqa",
+    "build",
+    "dist",
+    "node_modules",
+    ".tox",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+}
+
 
 class CallGraphIndex:
     """In-memory static call graph across Python files in a repository."""
@@ -18,8 +33,8 @@ class CallGraphIndex:
         self.symbol_files: dict[str, str] = {}
 
     def index_repository(self, repo_root: Path, ignore_dirs: set[str] | None = None) -> None:
-        ignored = ignore_dirs or {".git", ".venv", "venv", "__pycache__", ".pr-sqa", "build", "dist"}
-        for py_file in repo_root.rglob("*.py"):
+        ignored = ignore_dirs or _DEFAULT_IGNORED_DIRS
+        for py_file in sorted(repo_root.rglob("*.py")):
             if any(part in ignored for part in py_file.parts):
                 continue
             rel_path = py_file.relative_to(repo_root).as_posix()
@@ -41,8 +56,9 @@ class CallGraphIndex:
 
     def analyze_impact(self, changed_files: list[str], max_depth: int = 3) -> CallGraphImpact:
         """Traverse callers and callees from all symbols defined in changed_files."""
+        changed_set = set(changed_files)
         seed_symbols = [
-            sym for sym, path in self.symbol_files.items() if path in set(changed_files)
+            sym for sym, path in self.symbol_files.items() if path in changed_set
         ]
 
         downstream = self._bfs(seed_symbols, self.callers, max_depth)
@@ -71,16 +87,21 @@ class CallGraphIndex:
         for seed in seeds:
             visited: set[str] = set()
             short_name = seed.split("::")[-1].split(".")[-1]
+            queued: set[str] = {seed, short_name}
             queue: deque[tuple[str, int]] = deque([(seed, 0), (short_name, 0)])
             while queue:
                 node, depth = queue.popleft()
                 if depth >= max_depth:
                     continue
                 for neighbor in adjacency.get(node, ()):
-                    if neighbor not in visited and neighbor != seed:
+                    if neighbor != seed:
                         visited.add(neighbor)
+                    if neighbor not in queued:
+                        queued.add(neighbor)
                         queue.append((neighbor, depth + 1))
-                        short_neighbor = neighbor.split("::")[-1].split(".")[-1]
+                    short_neighbor = neighbor.split("::")[-1].split(".")[-1]
+                    if short_neighbor not in queued:
+                        queued.add(short_neighbor)
                         queue.append((short_neighbor, depth + 1))
             if visited:
                 result[seed] = visited

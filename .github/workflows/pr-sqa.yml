@@ -23,10 +23,10 @@ jobs:
           python-version: "3.12"
 
       - name: Install pr-sqa
-        run: pip install -e .
+        run: pip install --no-cache-dir -e .
 
       - name: Build runner container (cached)
-        if: env.PR_SQA_RUNNER_MODE == 'docker'
+        if: vars.PR_SQA_RUNNER_MODE == 'docker'
         run: docker build -t pr-sqa-runner:latest -f docker/Dockerfile.runner .
 
       - name: Run PR SQA pipeline

@@ -1,0 +1,223 @@
+# PR SQA Installation & Customer Usage Guide
+
+This guide covers two workflows:
+1. **[Part 1 — Installing PR SQA in a Repository](#part-1--installing-pr-sqa-in-a-repository)** (for developers & maintainers)
+2. **[Part 2 — Deploying & Using PR SQA for Customers](#part-2--deploying--using-pr-sqa-for-customers)** (for teams, tech leads, and customer rollouts)
+
+---
+
+## Part 1 — Installing PR SQA in a Repository
+
+### Prerequisites
+
+- **Python 3.11+**
+- **Git**
+- **Docker** *(optional, recommended for isolated container test execution)*
+
+### Step 1: Install the `pr-sqa` CLI
+
+Choose whichever installation method fits your workflow:
+
+```bash
+# Install from a Git repository (recommended for customer repos)
+pip install "git+https://github.com/YOUR_ORG/pr-sqa.git"
+
+# Or with uv / pipx as an isolated global CLI tool
+uv tool install "git+https://github.com/YOUR_ORG/pr-sqa.git"
+
+# Or locally from a cloned copy of pr-sqa
+pip install -e /path/to/pr-sqa
+```
+
+Verify installation:
+
+```bash
+pr-sqa --version
+```
+
+### Step 2: Bootstrap Your Target Repository
+
+Run `pr-sqa init` inside the repository you want to protect (or pass `--repo`):
+
+```bash
+cd /path/to/your-project
+pr-sqa init
+```
+
+This creates and updates three things automatically:
+1. **`pr-sqa.toml`** — auto-detects common test runners (`pytest`, `unittest`, `npm test`, `go test ./...`) and writes default settings.
+2. **`.github/workflows/pr-sqa.yml`** — GitHub Actions workflow triggered on pull requests (`opened`, `synchronize`, `reopened`).
+3. **`.gitignore`** — appends `.pr-sqa/` so ephemeral generated tests never pollute `git status`.
+
+Useful flags for `pr-sqa init`:
+- `--no-ci`: skip generating `.github/workflows/pr-sqa.yml` (useful if you use GitLab CI, Jenkins, or local runs only).
+- `--force`: overwrite existing `pr-sqa.toml` and workflow files.
+
+### Step 3: Verify Environment Readiness
+
+Run the diagnostic command inside your repository:
+
+```bash
+pr-sqa doctor
+```
+
+To also verify live connectivity with your configured LLM endpoint:
+
+```bash
+pr-sqa doctor --check-llm
+```
+
+### Step 4: Configure `pr-sqa.toml`
+
+Edit `pr-sqa.toml` in your repository root to match your stack and policy:
+
+```toml
+[llm]
+# Supported providers: "mock", "ollama", "openai_compat", "anthropic"
+provider = "ollama"
+model = "qwen2.5-coder:14b"
+base_url = "http://localhost:11434/v1"
+temperature = 0.1
+timeout_seconds = 60
+max_retries = 1
+
+[context]
+include_call_graph = true
+call_graph_max_depth = 3
+git_history_commits = 10
+docs_paths = ["README.md", "docs"]
+# Optional deterministic shell commands returning telemetry/metrics context
+telemetry_hooks = []
+
+[tests]
+synthesize_tests = true
+synthesize_benchmarks = true
+# "auto" -> ephemeral (.pr-sqa/generated_tests) for small PRs,
+#           permanent (tests/generated) when changed lines >= threshold
+persistence_mode = "auto"
+complexity_threshold_lines = 80
+ephemeral_dir = ".pr-sqa/generated_tests"
+permanent_dir = "tests/generated"
+
+[runner]
+mode = "docker" # "docker" (isolated) or "local"
+docker_image = "pr-sqa-runner:latest"
+dockerfile = "docker/Dockerfile.runner"
+docker_network = "none" # blocks outbound network inside test container
+unit_test_cmd = "pytest"
+integration_test_cmd = "pytest -m integration"
+cpu_limit = "2.0"
+memory_limit = "2g"
+timeout_seconds = 600
+
+[review]
+block_on_test_failure = true
+block_on_security_critical = true
+block_on_style_or_optimization = false
+```
+
+### Step 5: Configure GitHub Actions Variables & Secrets
+
+In your target repository on GitHub, go to **Settings -> Secrets and variables -> Actions**:
+
+| Kind | Name | Example Value |
+| --- | --- | --- |
+| Variable | `PR_SQA_PACKAGE_SPEC` | `git+https://github.com/YOUR_ORG/pr-sqa.git@v0.1.0` |
+| Variable | `PR_SQA_LLM_PROVIDER` | `openai_compat`, `anthropic`, `ollama`, or `mock` |
+| Variable | `PR_SQA_LLM_MODEL` | `gpt-4o-mini`, `claude-3-5-sonnet-latest`, or `qwen2.5-coder:14b` |
+| Variable | `PR_SQA_LLM_BASE_URL` | `https://api.openai.com/v1` or `http://internal-llm:11434/v1` |
+| Variable | `PR_SQA_RUNNER_MODE` | `docker` or `local` |
+| Secret | `PR_SQA_LLM_API_KEY` | Your API key (leave empty for local Ollama/vLLM/mock) |
+
+> **Important:** Keep `fetch-depth: 0` in `actions/checkout@v4` so PR SQA can compute merge-base diffs and read recent commit history.
+
+### Step 6: Run Locally Before Pushing
+
+```bash
+# Compare current branch against main
+pr-sqa run --base main --head HEAD
+
+# Check uncommitted local changes before committing (ephemeral tests only)
+pr-sqa run --base HEAD --head WORKING --ephemeral
+
+# Override provider/mode on the fly and save JSON report
+pr-sqa run --base main --head HEAD --provider ollama --model llama3.1:8b --format json --output .pr-sqa/report.json
+```
+
+---
+
+## Part 2 — Deploying & Using PR SQA for Customers
+
+### 1. Choosing a Deployment Model
+
+PR SQA separates **deterministic verification** from the **LLM reasoning adapter**, allowing customers to pick the privacy and cost profile they require:
+
+| Deployment Model | How It Runs | Best For |
+| --- | --- | --- |
+| **Self-Hosted / Air-Gapped** | Ollama or vLLM inside customer VPC + `runner.mode = "docker"` (`docker_network = "none"`) | Proprietary codebases, strict compliance, zero external API dependency |
+| **Managed Cloud LLM** | OpenAI, Anthropic, or OpenRouter API + GitHub Actions runners | Fast onboarding with zero GPU infrastructure |
+| **Evaluation / Dry-Run** | `provider = "mock"` | Testing CI integration, call-graph extraction, and container runners before enabling AI |
+
+### 2. Customizing the Isolated Test Container
+
+For Docker verification (`mode = "docker"`), build a runner image containing your project's language runtime and dependencies so tests execute offline (`docker_network = "none"`):
+
+1. Copy `docker/Dockerfile.runner` into your repository.
+2. Uncomment or add your dependency installation step (`pip install -r requirements.txt`, `npm ci`, etc.).
+3. Build once or let CI cache it:
+
+```bash
+docker build -t pr-sqa-runner:latest -f docker/Dockerfile.runner .
+```
+
+### 3. How Teams Use PR SQA Day-to-Day
+
+When a developer opens or updates a Pull Request:
+
+1. **Deterministic Context Gathering runs first (no AI):**
+   - Extracts changed files, hunks, and symbols from `git diff`.
+   - Traverses the static AST call graph to find upstream callees and downstream callers (blast radius).
+   - Loads recent commit messages, relevant docs, and any configured telemetry hooks.
+2. **AI Diff & Blast-Radius Analysis:**
+   - Checks code validity, conciseness, necessity, cross-system impact, security risks, and performance optimization ideas.
+3. **Diff-to-Test & Benchmark Synthesis:**
+   - Generates targeted tests (and micro-benchmarks when enabled).
+   - Small diffs store tests ephemerally in `.pr-sqa/generated_tests/`; complex diffs (`>= complexity_threshold_lines`) write permanent tests into `tests/generated/` for review.
+4. **Full Verification Sweep:**
+   - Executes all unit tests, integration tests, synthesized PR tests, and benchmarks inside the configured runner (`docker` or `local`) with bounded CPU, RAM, and timeouts.
+5. **One Updatable PR Comment for the Tech Lead:**
+   - Re-pushes update the existing `<!-- pr-sqa-report -->` comment in place rather than spamming the PR thread.
+
+#### Reading the Verdict
+
+- **`PASS`**: All test suites passed, no critical correctness or security flaws were found. **Style, conciseness, and optimization comments never fail a working PR** — they appear under *Non-Blocking Suggestions* so the team stays fast without chasing perfection.
+- **`CHANGES_REQUESTED`**: A test suite failed (with collapsible failure output attached) or a blocking correctness/security issue was flagged.
+- **Tech Lead Decision**: Review the report summary, merge directly on `PASS`, or tag the developer / coding agent on specific suggestions you want addressed.
+
+### 4. Handling Model Deprecation or Provider Switches
+
+If a cloud model is deprecated or you migrate to an internal model server, no pipeline code changes are needed. Update `[llm]` in `pr-sqa.toml` (or repository Actions variables):
+
+```toml
+[llm]
+provider = "openai_compat"   # or "ollama", "anthropic"
+model = "new-model-name"
+base_url = "https://your-endpoint/v1"
+```
+
+### 5. Security & Isolation Checklist
+
+- Keep `docker_network = "none"` in `pr-sqa.toml` when running untrusted PR code or LLM-synthesized tests.
+- Keep `cpu_limit`, `memory_limit`, and `timeout_seconds` set to prevent runaway tests or benchmarks.
+- Scope `GITHUB_TOKEN` strictly to `contents: read` and `pull-requests: write`.
+- Review any commands placed in `context.telemetry_hooks` — they run deterministically in the CI environment.
+
+### 6. Troubleshooting
+
+| Symptom | Likely Cause | Fix |
+| --- | --- | --- |
+| Empty diff or missing commit history in CI | Shallow git clone | Ensure `actions/checkout@v4` has `fetch-depth: 0` |
+| `docker` runner fails immediately | Docker daemon not running or image not built | Run `pr-sqa doctor` and `docker build -t pr-sqa-runner:latest -f docker/Dockerfile.runner .` |
+| `tests/generated` not picked up by `unittest` | Missing package marker | `pr-sqa` auto-creates `tests/generated/__init__.py`; ensure `--unit-test-cmd` points to `tests` |
+| GitHub PR comment not posted | Missing env vars | Confirm `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, and `PR_NUMBER` are set and `--post-comment` is passed |
+| LLM returns malformed JSON | Local model wrapped JSON in prose/fences | `pr-sqa` auto-strips Markdown fences and retries (`max_retries = 1`); lower `temperature` to `0.0`–`0.1` |

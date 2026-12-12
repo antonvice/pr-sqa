@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -10,6 +12,7 @@ from pr_sqa.config import TestsConfig
 from pr_sqa.llm.provider import LLMProvider
 from pr_sqa.models import ContextBundle, GeneratedArtifact
 
+_SAFE_STEM_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _SYSTEM_PROMPT = """task: synthesize_tests
 You convert a git diff and its call-graph context into concrete Python unittest cases and optional micro-benchmarks.
 Return strict JSON:
@@ -43,19 +46,37 @@ def choose_persistence(ctx: ContextBundle, cfg: TestsConfig) -> Literal["ephemer
     return "ephemeral"
 
 
+def _sanitize_python_filename(raw_name: str, kind: str) -> str:
+    stem = Path(raw_name).stem
+    safe_stem = _SAFE_STEM_RE.sub("_", stem).strip("_") or "generated"
+    if kind == "benchmark":
+        if not safe_stem.startswith("bench_"):
+            safe_stem = f"bench_{safe_stem}"
+    else:
+        if not safe_stem.startswith("test_"):
+            safe_stem = f"test_{safe_stem}"
+    return f"{safe_stem}.py"
+
+
 def synthesize_tests(
     repo_root: Path,
     ctx: ContextBundle,
     llm: LLMProvider,
     cfg: TestsConfig,
 ) -> list[GeneratedArtifact]:
-    """Generate and materialize targeted test/benchmark files."""
+    """Generate, syntax-validate, and materialize targeted test/benchmark files."""
     if not cfg.synthesize_tests or not ctx.diff.files:
         return []
 
     persistence = choose_persistence(ctx, cfg)
     target_dir = repo_root / (cfg.permanent_dir if persistence == "permanent" else cfg.ephemeral_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
+
+    # Ensure unittest discover traverses nested permanent test subpackages (e.g. tests/generated)
+    if persistence == "permanent":
+        init_file = target_dir / "__init__.py"
+        if not init_file.exists():
+            init_file.write_text("", encoding="utf-8")
 
     user_payload = {
         "changed_files": [f.path for f in ctx.diff.files],
@@ -67,18 +88,36 @@ def synthesize_tests(
     raw = llm.complete_json(_SYSTEM_PROMPT, json.dumps(user_payload))
     artifacts: list[GeneratedArtifact] = []
 
-    for item in raw.get("tests", []) + (raw.get("benchmarks", []) if cfg.synthesize_benchmarks else []):
-        filename = Path(item.get("filename", "test_generated.py")).name
+    items = list(raw.get("tests", []))
+    if cfg.synthesize_benchmarks:
+        items.extend(raw.get("benchmarks", []))
+
+    for item in items:
+        kind = str(item.get("kind", "unit_test"))
+        if kind not in {"unit_test", "integration_test", "benchmark"}:
+            kind = "unit_test"
+
+        content = str(item.get("content", "")).strip()
+        if not content:
+            continue
+
+        # Deterministic guard: never write syntactically broken Python into the workspace
+        try:
+            ast.parse(content)
+        except SyntaxError:
+            continue
+
+        filename = _sanitize_python_filename(str(item.get("filename", "test_generated.py")), kind)
         dest = target_dir / filename
-        content = str(item.get("content", "")).strip() + "\n"
-        dest.write_text(content, encoding="utf-8")
+        normalized_content = content + "\n"
+        dest.write_text(normalized_content, encoding="utf-8")
         artifacts.append(
             GeneratedArtifact(
                 path=dest.relative_to(repo_root).as_posix(),
-                kind=item.get("kind", "unit_test"),
+                kind=kind,  # type: ignore[arg-type]
                 persistence=persistence,
-                content=content,
-                rationale=item.get("rationale", ""),
+                content=normalized_content,
+                rationale=str(item.get("rationale", "")),
             )
         )
 

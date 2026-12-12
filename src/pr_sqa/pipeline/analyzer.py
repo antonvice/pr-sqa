@@ -8,6 +8,7 @@ from pr_sqa.config import ReviewConfig
 from pr_sqa.llm.provider import LLMProvider
 from pr_sqa.models import AnalysisResult, ContextBundle, Finding
 
+_VALID_CATEGORIES = {"validity", "security", "conciseness", "optimization", "necessity"}
 _SYSTEM_PROMPT = """You are PR SQA, a pragmatic senior engineer reviewing a pull request.
 Analyze two things:
 1) Diff validity, conciseness, and necessity (flag bugs or dead code, avoid nitpicking).
@@ -44,6 +45,9 @@ def analyze_pr(
     if not ctx.diff.files:
         return AnalysisResult(valid=True, summary="No changed files detected in diff.", findings=[])
 
+    bounded_docs = {
+        k: v[:1000] for k, v in list(ctx.doc_snippets.items())[:5]
+    }
     user_payload = {
         "changed_files": [
             {
@@ -63,7 +67,7 @@ def analyze_pr(
             "impacted_files": ctx.call_graph.impacted_files,
         },
         "recent_commits": ctx.recent_commits,
-        "doc_keys": list(ctx.doc_snippets.keys()),
+        "docs": bounded_docs,
         "telemetry": ctx.telemetry_summary,
     }
 
@@ -71,23 +75,28 @@ def analyze_pr(
 
     findings: list[Finding] = []
     for item in raw.get("findings", []):
-        category = item.get("category", "validity")
-        severity = item.get("severity", "advisory")
-        # Enforce deterministic policy: style/conciseness/optimization never block unless configured
-        if category in {"conciseness", "optimization", "necessity"} and not review_cfg.block_on_style_or_optimization:
+        category = str(item.get("category", "validity")).lower()
+        if category not in _VALID_CATEGORIES:
+            category = "validity"
+
+        severity = "blocking" if item.get("severity") == "blocking" else "advisory"
+        if (
+            category in {"conciseness", "optimization", "necessity"}
+            and not review_cfg.block_on_style_or_optimization
+        ):
             severity = "advisory"
         if category == "security" and severity == "blocking" and not review_cfg.block_on_security_critical:
             severity = "advisory"
 
         findings.append(
             Finding(
-                category=category,
-                severity=severity,
-                file_path=item.get("file_path", "(unknown)"),
+                category=category,  # type: ignore[arg-type]
+                severity=severity,  # type: ignore[arg-type]
+                file_path=str(item.get("file_path", "(unknown)")),
                 line=item.get("line"),
-                summary=item.get("summary", ""),
-                explanation=item.get("explanation", ""),
-                suggestion=item.get("suggestion", ""),
+                summary=str(item.get("summary", "")),
+                explanation=str(item.get("explanation", "")),
+                suggestion=str(item.get("suggestion", "")),
             )
         )
 

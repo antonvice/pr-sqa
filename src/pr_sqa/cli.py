@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
+import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
+from pr_sqa import __version__
 from pr_sqa.config import load_config
+from pr_sqa.llm.provider import build_llm_provider
 from pr_sqa.pipeline.orchestrator import run_pipeline
+from pr_sqa.templates import CUSTOMER_WORKFLOW_YML, DEFAULT_CONFIG_TOML
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -16,27 +23,56 @@ def main(argv: list[str] | None = None) -> int:
         prog="pr-sqa",
         description="Deterministic-first PR SQA pipeline (open-source CodeRabbit alternative).",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    init_p = sub.add_parser("init", help="Install pr-sqa config and CI workflow into a repository.")
+    init_p.add_argument("--repo", default=".", help="Target git repository root.")
+    init_p.add_argument("--force", action="store_true", help="Overwrite existing config/workflow files.")
+    init_p.add_argument("--no-ci", action="store_true", help="Skip creating .github/workflows/pr-sqa.yml.")
 
     run_p = sub.add_parser("run", help="Run the full PR SQA pipeline on a git diff range.")
     run_p.add_argument("--repo", default=".", help="Path to git repository root.")
     run_p.add_argument("--base", default="HEAD~1", help="Base git ref.")
-    run_p.add_argument("--head", default="HEAD", help="Head git ref.")
+    run_p.add_argument("--head", default="HEAD", help="Head git ref (or WORKING for uncommitted diff).")
     run_p.add_argument("--config", default=None, help="Optional path to pr-sqa.toml.")
-    run_p.add_argument("--post-comment", action="store_true", help="Post report to GitHub PR.")
+    run_p.add_argument("--provider", default=None, help="Override configured LLM provider.")
+    run_p.add_argument("--model", default=None, help="Override configured LLM model.")
+    run_p.add_argument("--mode", choices=["local", "docker"], default=None, help="Override runner mode.")
+    run_p.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Force synthesized tests into the ephemeral directory (ideal for local pre-push runs).",
+    )
+    run_p.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format.")
+    run_p.add_argument("--output", default=None, help="Optional file path to write report.")
+    run_p.add_argument("--post-comment", action="store_true", help="Post/update report on GitHub PR.")
 
-    doc_p = sub.add_parser("doctor", help="Check git, python, docker, and config readiness.")
+    doc_p = sub.add_parser("doctor", help="Check git, python, docker, config, and optional LLM readiness.")
     doc_p.add_argument("--repo", default=".", help="Path to git repository root.")
+    doc_p.add_argument("--check-llm", action="store_true", help="Verify live LLM connectivity.")
 
     args = parser.parse_args(argv)
 
+    if args.command == "init":
+        return _cmd_init(Path(args.repo).resolve(), force=args.force, with_ci=not args.no_ci)
+
     if args.command == "doctor":
-        return _cmd_doctor(Path(args.repo).resolve())
+        return _cmd_doctor(Path(args.repo).resolve(), check_llm=args.check_llm)
 
     if args.command == "run":
         repo_root = Path(args.repo).resolve()
         cfg_path = Path(args.config).resolve() if args.config else None
         cfg = load_config(repo_root, cfg_path)
+        if args.provider:
+            cfg.llm.provider = args.provider
+        if args.model:
+            cfg.llm.model = args.model
+        if args.mode:
+            cfg.runner.mode = args.mode
+        if args.ephemeral:
+            cfg.tests.persistence_mode = "ephemeral"
+
         report = run_pipeline(
             repo_root=repo_root,
             base_ref=args.base,
@@ -44,26 +80,109 @@ def main(argv: list[str] | None = None) -> int:
             config=cfg,
             post_comment=args.post_comment,
         )
-        print(report.markdown)
+
+        rendered = (
+            json.dumps(dataclasses.asdict(report), indent=2)
+            if args.format == "json"
+            else report.markdown
+        )
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered + "\n", encoding="utf-8")
+
+        print(rendered)
         return 0 if report.verdict == "PASS" else 1
 
     return 2
 
 
-def _cmd_doctor(repo_root: Path) -> int:
+def _detect_stack(repo_root: Path) -> tuple[str, str]:
+    """Best-effort detection of test command and container base image."""
+    pyproject = repo_root / "pyproject.toml"
+    if (repo_root / "pytest.ini").exists() or (
+        pyproject.exists() and "pytest" in pyproject.read_text(encoding="utf-8", errors="ignore")
+    ):
+        return "pytest", "python:3.12-slim"
+    if (repo_root / "package.json").exists():
+        return "npm test", "node:22-slim"
+    if (repo_root / "go.mod").exists():
+        return "go test ./...", "golang:1.23"
+    return "python3 -m unittest discover -s tests", "pr-sqa-runner:latest"
+
+
+def _cmd_init(repo_root: Path, force: bool, with_ci: bool) -> int:
+    repo_root.mkdir(parents=True, exist_ok=True)
+    test_cmd, docker_image = _detect_stack(repo_root)
+
+    cfg_file = repo_root / "pr-sqa.toml"
+    if not cfg_file.exists() or force:
+        cfg_file.write_text(
+            DEFAULT_CONFIG_TOML.format(
+                docker_image=docker_image,
+                unit_test_cmd=test_cmd,
+                integration_test_cmd=test_cmd,
+            ),
+            encoding="utf-8",
+        )
+        print(f"Created {cfg_file}")
+    else:
+        print(f"Skipped {cfg_file} (already exists; pass --force to overwrite)")
+
+    if with_ci:
+        wf_file = repo_root / ".github" / "workflows" / "pr-sqa.yml"
+        if not wf_file.exists() or force:
+            wf_file.parent.mkdir(parents=True, exist_ok=True)
+            wf_file.write_text(CUSTOMER_WORKFLOW_YML, encoding="utf-8")
+            print(f"Created {wf_file}")
+        else:
+            print(f"Skipped {wf_file} (already exists; pass --force to overwrite)")
+
+    gitignore = repo_root / ".gitignore"
+    existing_gi = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
+    if ".pr-sqa/" not in existing_gi:
+        prefix = "" if (not existing_gi or existing_gi.endswith("\n")) else "\n"
+        gitignore.write_text(existing_gi + prefix + ".pr-sqa/\n", encoding="utf-8")
+        print(f"Updated {gitignore} with .pr-sqa/")
+
+    return 0
+
+
+def _cmd_doctor(repo_root: Path, check_llm: bool = False) -> int:
     cfg = load_config(repo_root)
+    docker_bin = shutil.which("docker")
+    docker_daemon_ok = False
+    if docker_bin:
+        proc = subprocess.run(["docker", "info"], capture_output=True, text=True, check=False)
+        docker_daemon_ok = proc.returncode == 0
+
     checks = {
         "git": shutil.which("git") is not None,
         "python3": shutil.which("python3") is not None,
-        "docker": shutil.which("docker") is not None,
+        "docker_cli": docker_bin is not None,
+        "docker_daemon": docker_daemon_ok,
         "config_file": (repo_root / "pr-sqa.toml").exists(),
+        "github_token": bool(os.getenv("GITHUB_TOKEN")),
     }
     for name, ok in checks.items():
         status = "OK" if ok else "MISSING"
         print(f"[{status}] {name}")
     print(f"Configured LLM provider: {cfg.llm.provider} ({cfg.llm.model})")
-    print(f"Configured runner mode: {cfg.runner.mode}")
-    return 0 if checks["git"] and checks["python3"] else 1
+    print(f"Configured runner mode: {cfg.runner.mode} (network={cfg.runner.docker_network})")
+
+    if check_llm:
+        try:
+            provider = build_llm_provider(cfg.llm)
+            provider.complete_json("Reply with JSON {\"ok\": true}", "{}")
+            print("[OK] llm_connectivity")
+        except Exception as exc:
+            print(f"[FAIL] llm_connectivity: {exc}")
+            return 1
+
+    core_ok = checks["git"] and checks["python3"]
+    if cfg.runner.mode == "docker" and not checks["docker_daemon"]:
+        return 1
+    return 0 if core_ok else 1
 
 
 if __name__ == "__main__":

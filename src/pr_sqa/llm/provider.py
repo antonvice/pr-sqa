@@ -1,13 +1,16 @@
-"""Model-agnostic LLM adapter supporting local (Ollama/vLLM), OpenAI-compatible APIs, and offline mock."""
+"""Model-agnostic LLM adapter supporting local (Ollama/vLLM), OpenAI-compatible APIs, Anthropic, and offline mock."""
 
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from typing import Protocol
 
 from pr_sqa.config import LLMConfig
+
+_FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```$", re.DOTALL)
 
 
 class LLMProvider(Protocol):
@@ -17,17 +20,48 @@ class LLMProvider(Protocol):
         ...
 
 
+def extract_json_object(raw_text: str) -> dict:
+    """Parse JSON cleanly even if a model wraps it in Markdown fences or extra prose."""
+    text = raw_text.strip()
+    fence_match = _FENCE_RE.match(text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(text[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+
+    raise ValueError(f"Expected JSON object from LLM, got: {raw_text[:200]}")
+
+
 class MockLLMProvider:
     """Deterministic offline provider for local template verification and CI smoke runs."""
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
+        try:
+            payload = json.loads(user_prompt)
+        except json.JSONDecodeError:
+            payload = {}
+
         if "synthesize_tests" in system_prompt:
+            changed = payload.get("changed_files", [])
+            scope = ", ".join(changed[:3]) if changed else "diff"
             return {
                 "tests": [
                     {
                         "filename": "test_pr_sqa_smoke.py",
                         "kind": "unit_test",
-                        "rationale": "Smoke-check modified symbols detected in diff.",
+                        "rationale": f"Smoke-check modified scope ({scope}).",
                         "content": (
                             "import unittest\n\n"
                             "class TestPRSmoke(unittest.TestCase):\n"
@@ -39,6 +73,8 @@ class MockLLMProvider:
                 "benchmarks": [],
             }
 
+        changed_files = payload.get("changed_files", [])
+        first_file = changed_files[0].get("path", "(general)") if changed_files else "(general)"
         return {
             "valid": True,
             "summary": "Diff is scoped and passes baseline validity checks (mock provider).",
@@ -46,50 +82,96 @@ class MockLLMProvider:
                 {
                     "category": "conciseness",
                     "severity": "advisory",
-                    "file_path": "(general)",
+                    "file_path": first_file,
                     "summary": "Mock mode active",
-                    "explanation": "Configure [llm] provider = 'openai_compat' or 'ollama' in pr-sqa.toml for real diff analysis.",
+                    "explanation": "Configure [llm] provider = 'openai_compat', 'ollama', or 'anthropic' in pr-sqa.toml for real diff analysis.",
                     "suggestion": "Run with a local Ollama model or API key when ready.",
                 }
             ],
         }
 
 
-class OpenAICompatLLMProvider:
-    """Zero-dependency OpenAI-compatible HTTP client (works with OpenAI, Ollama /v1, vLLM)."""
+class _BaseHTTPJsonProvider:
+    """Shared HTTP POST + retry plumbing for JSON LLM endpoints."""
 
     def __init__(self, cfg: LLMConfig) -> None:
         self.cfg = cfg
 
+    def _post_json(self, url: str, payload: dict, headers: dict[str, str]) -> dict:
+        last_err: Exception | None = None
+        attempts = max(1, self.cfg.max_retries + 1)
+
+        for _ in range(attempts):
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.cfg.timeout_seconds) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")[:500]
+                last_err = RuntimeError(f"LLM HTTP {exc.code} from {url}: {detail}")
+                if exc.code < 500 and exc.code != 429:
+                    raise last_err from exc
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                last_err = RuntimeError(f"LLM request to {url} failed: {exc}")
+
+        assert last_err is not None
+        raise last_err
+
+
+class OpenAICompatLLMProvider(_BaseHTTPJsonProvider):
+    """Zero-dependency OpenAI-compatible HTTP client (OpenAI, Ollama /v1, vLLM, OpenRouter)."""
+
     def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
-        url = f"{self.cfg.base_url.rstrip('/')}/chat/completions"
-        payload = {
+        base = self.cfg.base_url.rstrip("/")
+        url = f"{base}/chat/completions"
+        payload: dict = {
             "model": self.cfg.model,
             "temperature": self.cfg.temperature,
-            "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if self.cfg.provider.lower() in {"openai", "openai_compat"}:
+            payload["response_format"] = {"type": "json_object"}
+
         headers = {"Content-Type": "application/json"}
         if self.cfg.api_key:
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.cfg.timeout_seconds) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"LLM request to {url} failed: {exc}") from exc
-
+        body = self._post_json(url, payload, headers)
         content = body["choices"][0]["message"]["content"]
-        return json.loads(content)
+        return extract_json_object(content)
+
+
+class AnthropicLLMProvider(_BaseHTTPJsonProvider):
+    """Zero-dependency Anthropic Messages API client."""
+
+    def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
+        base = self.cfg.base_url.rstrip("/")
+        if base == "http://localhost:11434/v1":
+            base = "https://api.anthropic.com/v1"
+        url = f"{base}/messages"
+        payload = {
+            "model": self.cfg.model,
+            "max_tokens": 4096,
+            "temperature": self.cfg.temperature,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": self.cfg.api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        body = self._post_json(url, payload, headers)
+        text_blocks = [b.get("text", "") for b in body.get("content", []) if b.get("type") == "text"]
+        return extract_json_object("\n".join(text_blocks))
 
 
 def build_llm_provider(cfg: LLMConfig) -> LLMProvider:
@@ -99,4 +181,6 @@ def build_llm_provider(cfg: LLMConfig) -> LLMProvider:
         return MockLLMProvider()
     if provider in {"openai_compat", "openai", "ollama", "vllm"}:
         return OpenAICompatLLMProvider(cfg)
+    if provider == "anthropic":
+        return AnthropicLLMProvider(cfg)
     raise ValueError(f"Unsupported LLM provider: {cfg.provider}")

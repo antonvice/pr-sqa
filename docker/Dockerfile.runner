@@ -7,7 +7,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
+# Optional: install your repository's test dependencies into the runner image
+# so verification stays offline (`docker_network = "none"`) and deterministic:
+# COPY requirements.txt pyproject.toml ./
+# RUN pip install --no-cache-dir -r requirements.txt
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp
 
 CMD ["python3", "-m", "unittest", "discover", "-s", "tests"]

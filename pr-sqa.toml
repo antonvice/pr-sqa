@@ -1,11 +1,12 @@
 [llm]
-# Model-agnostic adapter: "mock", "openai_compat", or "ollama"
+# Model-agnostic adapter: "mock", "openai_compat", "ollama", or "anthropic"
 # Swap models cleanly without touching pipeline logic if a model is deprecated.
 provider = "mock"
 model = "llama3.1:8b"
 base_url = "http://localhost:11434/v1"
 temperature = 0.1
 timeout_seconds = 60
+max_retries = 1
 
 [context]
 # Deterministic context gathering (pure code, no AI)
@@ -30,6 +31,7 @@ permanent_dir = "tests/generated"
 mode = "local" # "docker" or "local"
 docker_image = "pr-sqa-runner:latest"
 dockerfile = "docker/Dockerfile.runner"
+docker_network = "none" # Keep "none" for strict sandbox isolation
 unit_test_cmd = "python3 -m unittest discover -s tests"
 integration_test_cmd = "python3 -m unittest discover -s tests"
 cpu_limit = "2.0"

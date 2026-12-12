@@ -66,18 +66,23 @@ def parse_unified_diff(raw_diff: str, base_ref: str = "HEAD~1", head_ref: str = 
 
 
 def collect_git_diff(repo_root: Path, base_ref: str, head_ref: str) -> DiffBundle:
-    """Run git diff deterministically and parse the output."""
-    cmd = ["git", "-C", str(repo_root), "diff", "--unified=3", f"{base_ref}..{head_ref}"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        # Fallback for repos with uncommitted changes or single commit
-        fallback = subprocess.run(
-            ["git", "-C", str(repo_root), "diff", "--unified=3", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        raw = fallback.stdout if fallback.returncode == 0 else ""
-    else:
-        raw = proc.stdout
+    """Run git diff deterministically, preferring PR merge-base diffs (`...`)."""
+    if head_ref == "WORKING":
+        cmd = ["git", "-C", str(repo_root), "diff", "--unified=3", base_ref]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        raw = proc.stdout if proc.returncode == 0 else ""
+        return parse_unified_diff(raw, base_ref=base_ref, head_ref=head_ref)
+
+    candidates = [
+        ["git", "-C", str(repo_root), "diff", "--unified=3", f"{base_ref}...{head_ref}"],
+        ["git", "-C", str(repo_root), "diff", "--unified=3", f"{base_ref}..{head_ref}"],
+        ["git", "-C", str(repo_root), "diff", "--unified=3", "HEAD"],
+    ]
+    raw = ""
+    for cmd in candidates:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            raw = proc.stdout
+            break
+
     return parse_unified_diff(raw, base_ref=base_ref, head_ref=head_ref)

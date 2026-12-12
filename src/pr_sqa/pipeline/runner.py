@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -23,7 +26,7 @@ def run_verification(
     if cfg.integration_test_cmd and cfg.integration_test_cmd != cfg.unit_test_cmd:
         suites.append(_exec_suite(repo_root, cfg, "integration-tests", cfg.integration_test_cmd))
 
-    # Run ephemeral synthesized unit/integration tests if they live outside standard test dir
+    # Run ephemeral synthesized unit/integration tests stored outside the standard test dir
     ephemeral_test_dirs = {
         str(Path(a.path).parent)
         for a in artifacts
@@ -43,31 +46,66 @@ def run_verification(
     return VerificationResult(mode=mode, suites=suites, benchmarks=benchmarks)
 
 
+def _local_env(repo_root: Path) -> dict[str, str]:
+    """Preserve active Python toolchain and support src/-layout repositories."""
+    env = os.environ.copy()
+    py_bin_dir = str(Path(sys.executable).parent)
+    existing_path = env.get("PATH", "")
+    if py_bin_dir not in existing_path.split(os.pathsep):
+        env["PATH"] = f"{py_bin_dir}{os.pathsep}{existing_path}" if existing_path else py_bin_dir
+
+    src_dir = repo_root / "src"
+    if src_dir.is_dir():
+        existing_pp = env.get("PYTHONPATH", "")
+        src_str = str(src_dir)
+        if src_str not in existing_pp.split(os.pathsep):
+            env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing_pp}" if existing_pp else src_str
+
+    return env
+
+
 def _exec_suite(repo_root: Path, cfg: RunnerConfig, name: str, inner_cmd: str) -> SuiteRunResult:
     start = time.monotonic()
+    env: dict[str, str] | None = None
+
     if cfg.mode == "docker":
+        if shutil.which("docker") is None:
+            return SuiteRunResult(
+                name=name,
+                command=inner_cmd,
+                passed=False,
+                exit_code=127,
+                duration_seconds=0.0,
+                stderr="Docker runner mode requested, but `docker` binary was not found on PATH.",
+            )
         cmd = [
             "docker",
             "run",
             "--rm",
+            f"--network={cfg.docker_network}",
             f"--cpus={cfg.cpu_limit}",
             f"--memory={cfg.memory_limit}",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
             "-v",
             f"{repo_root}:/workspace",
             "-w",
             "/workspace",
-            cfg.docker_image,
-            "sh",
-            "-lc",
-            inner_cmd,
         ]
+        if hasattr(os, "getuid") and hasattr(os, "getgid"):
+            cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+        cmd.extend([cfg.docker_image, "sh", "-c", inner_cmd])
     else:
-        cmd = ["sh", "-lc", inner_cmd]
+        env = _local_env(repo_root)
+        cmd = ["sh", "-c", inner_cmd]
 
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(repo_root),
+            env=env,
             capture_output=True,
             text=True,
             timeout=cfg.timeout_seconds,

@@ -16,6 +16,7 @@ class LLMConfig:
     api_key: str = ""
     temperature: float = 0.1
     timeout_seconds: int = 60
+    max_retries: int = 1
 
 
 @dataclass(slots=True)
@@ -42,6 +43,7 @@ class RunnerConfig:
     mode: str = "local"
     docker_image: str = "pr-sqa-runner:latest"
     dockerfile: str = "docker/Dockerfile.runner"
+    docker_network: str = "none"
     unit_test_cmd: str = "python3 -m unittest discover -s tests"
     integration_test_cmd: str = "python3 -m unittest discover -s tests"
     cpu_limit: str = "2.0"
@@ -79,12 +81,13 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
     review_raw = raw.get("review", {})
 
     llm = LLMConfig(
-        provider=os.getenv("PR_SQA_LLM_PROVIDER", llm_raw.get("provider", "mock")),
-        model=os.getenv("PR_SQA_LLM_MODEL", llm_raw.get("model", "llama3.1:8b")),
-        base_url=os.getenv("PR_SQA_LLM_BASE_URL", llm_raw.get("base_url", "http://localhost:11434/v1")),
-        api_key=os.getenv("PR_SQA_LLM_API_KEY", llm_raw.get("api_key", "")),
+        provider=os.getenv("PR_SQA_LLM_PROVIDER") or llm_raw.get("provider", "mock"),
+        model=os.getenv("PR_SQA_LLM_MODEL") or llm_raw.get("model", "llama3.1:8b"),
+        base_url=os.getenv("PR_SQA_LLM_BASE_URL") or llm_raw.get("base_url", "http://localhost:11434/v1"),
+        api_key=os.getenv("PR_SQA_LLM_API_KEY") or llm_raw.get("api_key", ""),
         temperature=float(llm_raw.get("temperature", 0.1)),
         timeout_seconds=int(llm_raw.get("timeout_seconds", 60)),
+        max_retries=int(llm_raw.get("max_retries", 1)),
     )
 
     context = ContextConfig(
@@ -105,9 +108,10 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
     )
 
     runner = RunnerConfig(
-        mode=os.getenv("PR_SQA_RUNNER_MODE", str(runner_raw.get("mode", "local"))),
+        mode=os.getenv("PR_SQA_RUNNER_MODE") or str(runner_raw.get("mode", "local")),
         docker_image=str(runner_raw.get("docker_image", "pr-sqa-runner:latest")),
         dockerfile=str(runner_raw.get("dockerfile", "docker/Dockerfile.runner")),
+        docker_network=os.getenv("PR_SQA_RUNNER_NETWORK") or str(runner_raw.get("docker_network", "none")),
         unit_test_cmd=str(runner_raw.get("unit_test_cmd", "python3 -m unittest discover -s tests")),
         integration_test_cmd=str(
             runner_raw.get("integration_test_cmd", "python3 -m unittest discover -s tests")
