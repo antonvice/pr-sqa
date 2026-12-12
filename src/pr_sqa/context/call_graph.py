@@ -53,6 +53,38 @@ _SKIP_KEYWORDS = {
 }
 
 
+_NOISY_SHORT_NAMES = {
+    "get",
+    "set",
+    "keys",
+    "values",
+    "items",
+    "append",
+    "extend",
+    "pop",
+    "clear",
+    "copy",
+    "update",
+    "strip",
+    "split",
+    "join",
+    "replace",
+    "format",
+    "read",
+    "write",
+    "close",
+    "open",
+    "encode",
+    "decode",
+    "start",
+    "stop",
+    "run",
+    "main",
+    "add",
+    "remove",
+}
+
+
 class CallGraphIndex:
     """In-memory static call graph with incremental mtime/size disk caching."""
 
@@ -61,6 +93,7 @@ class CallGraphIndex:
         self.callers: dict[str, set[str]] = defaultdict(set)
         self.symbol_files: dict[str, str] = {}
         self.symbol_signatures: dict[str, str] = {}
+        self.file_imports: dict[str, set[str]] = defaultdict(set)
         self.all_files: set[str] = set()
 
     def index_repository(
@@ -70,7 +103,7 @@ class CallGraphIndex:
         use_cache: bool = True,
     ) -> None:
         ignored = ignore_dirs or _DEFAULT_IGNORED_DIRS
-        cache_path = repo_root / ".pr-sqa" / "cache" / "callgraph_v2.json"
+        cache_path = repo_root / ".pr-sqa" / "cache" / "callgraph_v3.json"
         old_cache = self._load_cache(cache_path) if use_cache else {}
         new_cache: dict[str, dict] = {}
 
@@ -120,6 +153,7 @@ class CallGraphIndex:
                 "sig": sig_key,
                 "calls": {k: sorted(v) for k, v in visitor.calls.items()},
                 "signatures": visitor.signatures,
+                "imports": sorted(visitor.imported_modules),
             }
 
         calls: dict[str, list[str]] = {}
@@ -157,6 +191,8 @@ class CallGraphIndex:
         return {"sig": sig_key, "calls": calls, "signatures": signatures}
 
     def _ingest_entry(self, rel_path: str, entry: dict) -> None:
+        for mod in entry.get("imports", []):
+            self.file_imports[rel_path].add(mod)
         for fq_name, called_names in entry.get("calls", {}).items():
             self.symbol_files[fq_name] = rel_path
             for target in called_names:
@@ -172,8 +208,8 @@ class CallGraphIndex:
             sym for sym, path in self.symbol_files.items() if path in changed_set
         ]
 
-        downstream = self._bfs(seed_symbols, self.callers, max_depth)
-        upstream = self._bfs(seed_symbols, self.callees, max_depth)
+        downstream = self._bfs(seed_symbols, self.callers, max_depth, check_imports=True)
+        upstream = self._bfs(seed_symbols, self.callees, max_depth, check_imports=False)
 
         impacted_files: set[str] = set(changed_files)
         impacted_signatures: dict[str, str] = {}
@@ -200,30 +236,55 @@ class CallGraphIndex:
             affected_test_files=affected_tests,
         )
 
-    @staticmethod
+    def _should_skip_noisy_edge(
+        self,
+        node: str,
+        neighbor: str,
+        seed_file: str,
+        seed_stem: str,
+        check_imports: bool,
+    ) -> bool:
+        if not (check_imports and node in _NOISY_SHORT_NAMES and "::" in neighbor):
+            return False
+        neighbor_file = self.symbol_files.get(neighbor, "")
+        return (
+            neighbor_file != seed_file
+            and seed_stem not in self.file_imports.get(neighbor_file, set())
+        )
+
     def _bfs(
+        self,
         seeds: list[str],
         adjacency: dict[str, set[str]],
         max_depth: int,
+        check_imports: bool = False,
     ) -> dict[str, set[str]]:
         result: dict[str, set[str]] = {}
         for seed in seeds:
             visited: set[str] = set()
+            seed_file = self.symbol_files.get(seed, "")
+            seed_stem = Path(seed_file).stem if seed_file else ""
             short_name = seed.split("::")[-1].split(".")[-1]
-            queued: set[str] = {seed, short_name}
-            queue: deque[tuple[str, int]] = deque([(seed, 0), (short_name, 0)])
+            queued: set[str] = {seed}
+            queue: deque[tuple[str, int]] = deque([(seed, 0)])
+            if short_name:
+                queued.add(short_name)
+                queue.append((short_name, 0))
+
             while queue:
                 node, depth = queue.popleft()
                 if depth >= max_depth:
                     continue
                 for neighbor in adjacency.get(node, ()):
+                    if self._should_skip_noisy_edge(node, neighbor, seed_file, seed_stem, check_imports):
+                        continue
                     if neighbor != seed:
                         visited.add(neighbor)
                     if neighbor not in queued:
                         queued.add(neighbor)
                         queue.append((neighbor, depth + 1))
                     short_neighbor = neighbor.split("::")[-1].split(".")[-1]
-                    if short_neighbor not in queued:
+                    if short_neighbor not in queued and short_neighbor not in _NOISY_SHORT_NAMES:
                         queued.add(short_neighbor)
                         queue.append((short_neighbor, depth + 1))
             if visited:
@@ -281,6 +342,7 @@ class _PythonSymbolVisitor(ast.NodeVisitor):
         self.scope_stack: list[str] = []
         self.calls: dict[str, set[str]] = defaultdict(set)
         self.signatures: dict[str, str] = {}
+        self.imported_modules: set[str] = set()
 
     def _current_fq(self) -> str:
         scope = ".".join(self.scope_stack) if self.scope_stack else "<module>"
@@ -313,10 +375,13 @@ class _PythonSymbolVisitor(ast.NodeVisitor):
     def visit_Import(self, node: ast.Import) -> None:
         fq = self._current_fq()
         for alias in node.names:
+            self.imported_modules.add(alias.name.split(".")[-1])
             self.calls[fq].add(alias.name.split(".")[-1])
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         fq = self._current_fq()
+        if node.module:
+            self.imported_modules.add(node.module.split(".")[-1])
         for alias in node.names:
             if alias.name != "*":
                 self.calls[fq].add(alias.name)

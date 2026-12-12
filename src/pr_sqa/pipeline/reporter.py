@@ -18,6 +18,7 @@ from pr_sqa.models import (
     Finding,
     GeneratedArtifact,
     PRReport,
+    PipelineTelemetry,
     SuiteRunResult,
     VerificationResult,
 )
@@ -141,6 +142,7 @@ def build_report(
     artifacts: list[GeneratedArtifact],
     verification: VerificationResult,
     review_cfg: ReviewConfig,
+    telemetry: PipelineTelemetry | None = None,
 ) -> PRReport:
     """Render a clear, pragmatic PR report. Style/optimizations never fail a working PR."""
     blocking_findings = [f for f in analysis.findings if f.severity == "blocking"]
@@ -181,6 +183,16 @@ def build_report(
     lines.extend(_render_suites_and_benchmarks(verification))
     lines.extend(_render_findings_sections(artifacts, blocking_findings, advisory_findings))
 
+    if telemetry is not None:
+        tok_total = telemetry.prompt_tokens + telemetry.completion_tokens
+        fb_note = " (fallback active)" if telemetry.fallback_used else ""
+        lines.extend(
+            [
+                "",
+                f"<sub>Pipeline telemetry — context: {telemetry.context_ms}ms | AI: {telemetry.ai_ms}ms ({telemetry.llm_calls} call(s), ~{tok_total} tokens, `{telemetry.model_used}`{fb_note}) | verification: {telemetry.verification_ms}ms</sub>",
+            ]
+        )
+
     return PRReport(
         verdict=verdict,
         markdown="\n".join(lines),
@@ -189,6 +201,7 @@ def build_report(
         verification=verification,
         risk=ctx.risk,
         sarif=build_sarif(analysis),
+        telemetry=telemetry,
     )
 
 
@@ -213,6 +226,19 @@ def _render_failure_details(suite: SuiteRunResult) -> list[str]:
         "```",
         "</details>",
     ]
+
+
+def write_github_step_summary(markdown: str) -> bool:
+    """Append the report to GitHub Actions Job Summary when GITHUB_STEP_SUMMARY is set."""
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY", "")
+    if not summary_path:
+        return False
+    try:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(markdown + "\n\n")
+        return True
+    except OSError:
+        return False
 
 
 def publish_github_comment(markdown: str, upsert: bool = True) -> bool:

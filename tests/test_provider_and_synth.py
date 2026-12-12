@@ -49,9 +49,9 @@ class TestProviderAndSynth(unittest.TestCase):
         self.assertEqual(extract_json_object('Here is the result:\n{"a": 3}\nDone.'), {"a": 3})
 
     def test_build_llm_provider_variants(self) -> None:
-        self.assertIsInstance(build_llm_provider(LLMConfig(provider="mock")), MockLLMProvider)
-        self.assertIsInstance(build_llm_provider(LLMConfig(provider="ollama")), OpenAICompatLLMProvider)
-        self.assertIsInstance(build_llm_provider(LLMConfig(provider="anthropic")), AnthropicLLMProvider)
+        self.assertIsInstance(build_llm_provider(LLMConfig(provider="mock")).primary, MockLLMProvider)
+        self.assertIsInstance(build_llm_provider(LLMConfig(provider="ollama")).primary, OpenAICompatLLMProvider)
+        self.assertIsInstance(build_llm_provider(LLMConfig(provider="anthropic")).primary, AnthropicLLMProvider)
         with self.assertRaises(ValueError):
             build_llm_provider(LLMConfig(provider="unknown_xyz"))
 

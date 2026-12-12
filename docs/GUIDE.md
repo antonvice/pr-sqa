@@ -123,6 +123,8 @@ block_on_test_failure = true
 block_on_security_critical = true
 block_on_style_or_optimization = false
 post_inline_comments = false
+ignore_rules = []
+custom_instructions = "Ensure public endpoints enforce auth checks."
 ```
 
 ### Step 5: Configure GitHub Actions Variables & Secrets
@@ -209,14 +211,24 @@ When a developer opens or updates a Pull Request:
 
 ### 4. Handling Model Deprecation or Provider Switches
 
-If a cloud model is deprecated or you migrate to an internal model server, no pipeline code changes are needed. Update `[llm]` in `pr-sqa.toml` (or repository Actions variables):
+If a cloud model is deprecated or you migrate to an internal model server, no pipeline code changes are needed. Update `[llm]` in `pr-sqa.toml` (or repository Actions variables), and optionally configure an automatic fallback model so CI never stalls on an outage or deprecation:
 
 ```toml
 [llm]
 provider = "openai_compat"   # or "ollama", "anthropic"
 model = "new-model-name"
 base_url = "https://your-endpoint/v1"
+fallback_provider = "ollama"
+fallback_model = "llama3.1:8b"
+fallback_base_url = "http://localhost:11434/v1"
 ```
+
+### 4b. Suppressing Intentional Patterns & Adding Team Rules
+
+- Suppress a specific line or rule inline in Python: `# pr-sqa: ignore` or `# pr-sqa: ignore[PY-DEEP-NESTING]`
+- Suppress project-wide in `pr-sqa.toml`: `ignore_rules = ["PY-LONG-FUNCTION"]`
+- Add repo-specific review guidelines in `pr-sqa.toml`: `custom_instructions = "All DB queries must enforce tenant_id filtering."`
+- Clean local temporary `.pr-sqa/` test artifacts anytime via `pr-sqa clean` (`--all` also resets caches).
 
 ### 5. Security & Isolation Checklist
 

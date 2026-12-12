@@ -11,6 +11,9 @@ base_url = "http://localhost:11434/v1"
 temperature = 0.1
 timeout_seconds = 60
 max_retries = 1
+# fallback_provider = "ollama"
+# fallback_model = "llama3.1:8b"
+# fallback_base_url = "http://localhost:11434/v1"
 
 [context]
 # Deterministic context gathering (pure code, no AI)
@@ -60,6 +63,8 @@ block_on_test_failure = true
 block_on_security_critical = true
 block_on_style_or_optimization = false
 post_inline_comments = false
+ignore_rules = []
+custom_instructions = ""
 """
 
 CUSTOMER_WORKFLOW_YML = """name: PR SQA Verification

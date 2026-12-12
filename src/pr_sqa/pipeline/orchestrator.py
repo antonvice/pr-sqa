@@ -1,19 +1,21 @@
-"""End-to-end 5-stage PR SQA orchestrator with parallel AI execution."""
+"""End-to-end 5-stage PR SQA orchestrator with parallel AI execution and stage telemetry."""
 
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from pr_sqa.config import PRSqaConfig, load_config
 from pr_sqa.context.collector import collect_context
 from pr_sqa.llm.provider import build_llm_provider
-from pr_sqa.models import PRReport
+from pr_sqa.models import PRReport, PipelineTelemetry
 from pr_sqa.pipeline.analyzer import analyze_pr
 from pr_sqa.pipeline.reporter import (
     build_report,
     publish_github_comment,
     publish_github_inline_comments,
+    write_github_step_summary,
 )
 from pr_sqa.pipeline.runner import run_verification
 from pr_sqa.pipeline.test_synth import synthesize_tests
@@ -30,9 +32,11 @@ def run_pipeline(
     cfg = config or load_config(repo_root)
     llm = build_llm_provider(cfg.llm)
 
+    t0 = time.monotonic()
     ctx = collect_context(repo_root, base_ref=base_ref, head_ref=head_ref, cfg=cfg.context)
+    context_ms = int((time.monotonic() - t0) * 1000)
 
-    # AI analysis and diff-to-test synthesis both read ctx independently: run in parallel
+    t1 = time.monotonic()
     with ThreadPoolExecutor(max_workers=2) as pool:
         analysis_future = pool.submit(
             analyze_pr,
@@ -45,7 +49,9 @@ def run_pipeline(
 
         analysis = analysis_future.result()
         artifacts = synth_future.result()
+    ai_ms = int((time.monotonic() - t1) * 1000)
 
+    t2 = time.monotonic()
     verification = run_verification(
         repo_root,
         cfg=cfg.runner,
@@ -55,14 +61,29 @@ def run_pipeline(
         repair_broken=cfg.tests.repair_broken_synthesized,
         affected_test_files=ctx.call_graph.affected_test_files,
     )
+    verification_ms = int((time.monotonic() - t2) * 1000)
+
+    telemetry = PipelineTelemetry(
+        context_ms=context_ms,
+        ai_ms=ai_ms,
+        verification_ms=verification_ms,
+        llm_calls=llm.stats.calls,
+        prompt_tokens=llm.stats.prompt_tokens,
+        completion_tokens=llm.stats.completion_tokens,
+        model_used=llm.stats.model_used,
+        fallback_used=llm.stats.fallback_used,
+    )
+
     report = build_report(
         ctx=ctx,
         analysis=analysis,
         artifacts=artifacts,
         verification=verification,
         review_cfg=cfg.review,
+        telemetry=telemetry,
     )
 
+    write_github_step_summary(report.markdown)
     if post_comment:
         publish_github_comment(report.markdown)
         if cfg.review.post_inline_comments:

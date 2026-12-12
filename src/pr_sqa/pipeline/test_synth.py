@@ -66,13 +66,34 @@ def _sanitize_python_filename(raw_name: str, kind: str) -> str:
     return f"{safe_stem}.py"
 
 
+def _contains_test_case(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            return True
+    return False
+
+
+def _unique_filename(raw_name: str, kind: str, used_names: set[str]) -> str:
+    base = _sanitize_python_filename(raw_name, kind)
+    if base not in used_names:
+        used_names.add(base)
+        return base
+    stem = Path(base).stem
+    idx = 2
+    while f"{stem}_{idx}.py" in used_names:
+        idx += 1
+    unique = f"{stem}_{idx}.py"
+    used_names.add(unique)
+    return unique
+
+
 def synthesize_tests(
     repo_root: Path,
     ctx: ContextBundle,
     llm: LLMProvider,
     cfg: TestsConfig,
 ) -> list[GeneratedArtifact]:
-    """Generate, syntax-validate, and materialize targeted test/benchmark files."""
+    """Generate, AST-validate, and materialize targeted test/benchmark files."""
     if not cfg.synthesize_tests or not ctx.diff.files:
         return []
 
@@ -97,6 +118,7 @@ def synthesize_tests(
 
     raw = llm.complete_json(_SYSTEM_PROMPT, json.dumps(user_payload))
     artifacts: list[GeneratedArtifact] = []
+    used_names: set[str] = set()
 
     items = list(raw.get("tests", []))
     if cfg.synthesize_benchmarks:
@@ -111,13 +133,15 @@ def synthesize_tests(
         if not content:
             continue
 
-        # Deterministic guard: never write syntactically broken Python into the workspace
+        # Deterministic guard: validate Python syntax and verify tests contain actual test functions
         try:
-            ast.parse(content)
+            tree = ast.parse(content)
         except SyntaxError:
             continue
+        if kind in {"unit_test", "integration_test"} and not _contains_test_case(tree):
+            continue
 
-        filename = _sanitize_python_filename(str(item.get("filename", "test_generated.py")), kind)
+        filename = _unique_filename(str(item.get("filename", "test_generated.py")), kind, used_names)
         dest = target_dir / filename
         normalized_content = content + "\n"
         dest.write_text(normalized_content, encoding="utf-8")

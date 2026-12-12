@@ -37,8 +37,13 @@ Style, conciseness, and optimizations MUST be severity='advisory'.
 """
 
 
-def _build_budgeted_payload(ctx: ContextBundle, budget_chars: int = 24000) -> str:
+def _build_budgeted_payload(
+    ctx: ContextBundle,
+    budget_chars: int = 24000,
+    custom_instructions: str = "",
+) -> str:
     payload: dict = {
+        "custom_team_rules": custom_instructions,
         "risk_profile": {
             "level": ctx.risk.level if ctx.risk else "LOW",
             "score": ctx.risk.score if ctx.risk else 0,
@@ -126,6 +131,13 @@ def _apply_review_policy(finding: Finding, review_cfg: ReviewConfig) -> Finding:
     )
 
 
+def _is_ignored_rule(finding: Finding, ignore_rules: list[str]) -> bool:
+    if not ignore_rules:
+        return False
+    norm = {r.strip().upper() for r in ignore_rules}
+    return finding.rule_id.upper() in norm or finding.category.upper() in norm
+
+
 def analyze_pr(
     ctx: ContextBundle,
     llm: LLMProvider,
@@ -134,7 +146,9 @@ def analyze_pr(
 ) -> AnalysisResult:
     """Run AI review over deterministic context and merge with static findings."""
     merged_findings: list[Finding] = [
-        _apply_review_policy(sf, review_cfg) for sf in ctx.static_findings
+        _apply_review_policy(sf, review_cfg)
+        for sf in ctx.static_findings
+        if not _is_ignored_rule(sf, review_cfg.ignore_rules)
     ]
     seen_keys = {
         (f.file_path, f.line, f.summary.lower()) for f in merged_findings
@@ -147,7 +161,11 @@ def analyze_pr(
             findings=merged_findings,
         )
 
-    user_json = _build_budgeted_payload(ctx, budget_chars=token_budget_chars)
+    user_json = _build_budgeted_payload(
+        ctx,
+        budget_chars=token_budget_chars,
+        custom_instructions=review_cfg.custom_instructions,
+    )
     raw = llm.complete_json(_SYSTEM_PROMPT, user_json)
 
     for item in raw.get("findings", []):
@@ -169,6 +187,8 @@ def analyze_pr(
             ),
             review_cfg,
         )
+        if _is_ignored_rule(candidate, review_cfg.ignore_rules):
+            continue
         key = (candidate.file_path, candidate.line, candidate.summary.lower())
         if key not in seen_keys:
             seen_keys.add(key)

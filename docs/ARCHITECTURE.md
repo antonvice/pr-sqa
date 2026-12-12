@@ -50,6 +50,6 @@ Diff & Blast-Radius Analyzer   Diff-to-Test & Benchmark Synthesizer
    └─ Lead merges or directs developer / coding agent
 ```
 
-## Model Deprecation Resilience
+## Model Deprecation & Outage Resilience
 
-Because `LLMProvider` speaks a minimal JSON contract (`OpenAICompatLLMProvider`, `AnthropicLLMProvider`, or `MockLLMProvider`), switching from a deprecated cloud model to another API provider or a self-hosted Ollama / vLLM endpoint only requires changing `[llm]` in `pr-sqa.toml` or environment variables.
+Because `LLMProvider` speaks a minimal JSON contract (`OpenAICompatLLMProvider`, `AnthropicLLMProvider`, or `MockLLMProvider`) wrapped in `TrackedFallbackLLMProvider`, switching from a deprecated cloud model to another API provider or a self-hosted Ollama / vLLM endpoint only requires changing `[llm]` in `pr-sqa.toml` or environment variables—and setting `fallback_provider` enables automatic failover if a primary endpoint fails. Stage latencies and token usage are reported in `PipelineTelemetry`.

@@ -76,6 +76,10 @@ def _build_parser() -> argparse.ArgumentParser:
     doc_p = sub.add_parser("doctor", help="Check git, python, docker, config, and optional LLM readiness.")
     doc_p.add_argument("--repo", default=".", help="Path to git repository root.")
     doc_p.add_argument("--check-llm", action="store_true", help="Verify live LLM connectivity.")
+
+    clean_p = sub.add_parser("clean", help="Remove ephemeral PR SQA tests and temporary probes.")
+    clean_p.add_argument("--repo", default=".", help="Path to git repository root.")
+    clean_p.add_argument("--all", action="store_true", help="Also remove call-graph caches and baselines.")
     return parser
 
 
@@ -86,11 +90,34 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_init(Path(args.repo).resolve(), force=args.force, ci_provider=ci_choice, with_hook=args.with_hook)
     if args.command == "doctor":
         return _cmd_doctor(Path(args.repo).resolve(), check_llm=args.check_llm)
+    if args.command == "clean":
+        return _cmd_clean(Path(args.repo).resolve(), remove_all=args.all)
     if args.command == "reply":
         return _cmd_reply(args)
     if args.command == "run":
         return _cmd_run(args)
     return 2
+
+
+def _cmd_clean(repo_root: Path, remove_all: bool = False) -> int:
+    sqa_dir = repo_root / ".pr-sqa"
+    if not sqa_dir.exists():
+        print("Nothing to clean.")
+        return 0
+    if remove_all:
+        shutil.rmtree(sqa_dir, ignore_errors=True)
+        print(f"Removed {sqa_dir}")
+        return 0
+
+    for rel in ("generated_tests", "cov_probe.py", "coverage_hits.json"):
+        target = sqa_dir / rel
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            print(f"Removed {target}")
+        elif target.is_file():
+            target.unlink(missing_ok=True)
+            print(f"Removed {target}")
+    return 0
 
 
 def _cmd_reply(args: argparse.Namespace) -> int:

@@ -1,11 +1,14 @@
-"""Model-agnostic LLM adapter supporting local (Ollama/vLLM), OpenAI-compatible APIs, Anthropic, and offline mock."""
+"""Model-agnostic LLM adapter with fallback failover and token/latency telemetry."""
 
 from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from typing import Protocol
 
 from pr_sqa.config import LLMConfig
@@ -18,6 +21,16 @@ class LLMProvider(Protocol):
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
         ...
+
+
+@dataclass(slots=True)
+class LLMUsageSnapshot:
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: int = 0
+    model_used: str = ""
+    fallback_used: bool = False
 
 
 def extract_json_object(raw_text: str) -> dict:
@@ -104,6 +117,7 @@ class _BaseHTTPJsonProvider:
 
     def __init__(self, cfg: LLMConfig) -> None:
         self.cfg = cfg
+        self.last_usage: tuple[int, int] = (0, 0)
 
     def _post_json(self, url: str, payload: dict, headers: dict[str, str]) -> dict:
         last_err: Exception | None = None
@@ -121,6 +135,7 @@ class _BaseHTTPJsonProvider:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")[:500]
+                exc.close()
                 last_err = RuntimeError(f"LLM HTTP {exc.code} from {url}: {detail}")
                 if exc.code < 500 and exc.code != 429:
                     raise last_err from exc
@@ -153,6 +168,11 @@ class OpenAICompatLLMProvider(_BaseHTTPJsonProvider):
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
 
         body = self._post_json(url, payload, headers)
+        usage = body.get("usage", {}) if isinstance(body, dict) else {}
+        self.last_usage = (
+            int(usage.get("prompt_tokens", 0) or 0),
+            int(usage.get("completion_tokens", 0) or 0),
+        )
         content = body["choices"][0]["message"]["content"]
         return extract_json_object(content)
 
@@ -178,12 +198,69 @@ class AnthropicLLMProvider(_BaseHTTPJsonProvider):
             "anthropic-version": "2023-06-01",
         }
         body = self._post_json(url, payload, headers)
+        usage = body.get("usage", {}) if isinstance(body, dict) else {}
+        self.last_usage = (
+            int(usage.get("input_tokens", 0) or 0),
+            int(usage.get("output_tokens", 0) or 0),
+        )
         text_blocks = [b.get("text", "") for b in body.get("content", []) if b.get("type") == "text"]
         return extract_json_object("\n".join(text_blocks))
 
 
-def build_llm_provider(cfg: LLMConfig) -> LLMProvider:
-    """Factory that isolates model/provider selection from pipeline code."""
+class TrackedFallbackLLMProvider:
+    """Wraps primary + optional fallback provider with thread-safe token & latency tracking."""
+
+    def __init__(
+        self,
+        primary: LLMProvider,
+        primary_label: str,
+        fallback: LLMProvider | None = None,
+        fallback_label: str = "",
+    ) -> None:
+        self.primary = primary
+        self.primary_label = primary_label
+        self.fallback = fallback
+        self.fallback_label = fallback_label
+        self._lock = threading.Lock()
+        self.stats = LLMUsageSnapshot(model_used=primary_label)
+
+    def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
+        start = time.monotonic()
+        active_provider = self.primary
+        active_label = self.primary_label
+        used_fallback = False
+
+        try:
+            result = active_provider.complete_json(system_prompt, user_prompt)
+        except Exception:
+            if self.fallback is None:
+                raise
+            active_provider = self.fallback
+            active_label = self.fallback_label
+            used_fallback = True
+            result = active_provider.complete_json(system_prompt, user_prompt)
+
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        usage = getattr(active_provider, "last_usage", (0, 0))
+        prompt_toks, comp_toks = usage if isinstance(usage, tuple) and len(usage) == 2 else (0, 0)
+        if prompt_toks == 0:
+            prompt_toks = max(1, (len(system_prompt) + len(user_prompt)) // 4)
+        if comp_toks == 0:
+            comp_toks = max(1, len(json.dumps(result)) // 4)
+
+        with self._lock:
+            self.stats.calls += 1
+            self.stats.prompt_tokens += prompt_toks
+            self.stats.completion_tokens += comp_toks
+            self.stats.latency_ms += elapsed_ms
+            self.stats.model_used = active_label
+            if used_fallback:
+                self.stats.fallback_used = True
+
+        return result
+
+
+def _build_single_provider(cfg: LLMConfig) -> LLMProvider:
     provider = cfg.provider.lower()
     if provider == "mock":
         return MockLLMProvider()
@@ -192,3 +269,31 @@ def build_llm_provider(cfg: LLMConfig) -> LLMProvider:
     if provider == "anthropic":
         return AnthropicLLMProvider(cfg)
     raise ValueError(f"Unsupported LLM provider: {cfg.provider}")
+
+
+def build_llm_provider(cfg: LLMConfig) -> TrackedFallbackLLMProvider:
+    """Build a telemetry-tracked provider with optional automatic fallback on failure."""
+    primary = _build_single_provider(cfg)
+    primary_label = f"{cfg.provider}:{cfg.model}"
+
+    fallback: LLMProvider | None = None
+    fallback_label = ""
+    if cfg.fallback_provider:
+        fb_cfg = LLMConfig(
+            provider=cfg.fallback_provider,
+            model=cfg.fallback_model or cfg.model,
+            base_url=cfg.fallback_base_url or cfg.base_url,
+            api_key=cfg.fallback_api_key or cfg.api_key,
+            temperature=cfg.temperature,
+            timeout_seconds=cfg.timeout_seconds,
+            max_retries=cfg.max_retries,
+        )
+        fallback = _build_single_provider(fb_cfg)
+        fallback_label = f"{fb_cfg.provider}:{fb_cfg.model}"
+
+    return TrackedFallbackLLMProvider(
+        primary=primary,
+        primary_label=primary_label,
+        fallback=fallback,
+        fallback_label=fallback_label,
+    )

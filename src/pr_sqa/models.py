@@ -122,6 +122,18 @@ class VerificationResult:
 
 
 @dataclass(slots=True)
+class PipelineTelemetry:
+    context_ms: int = 0
+    ai_ms: int = 0
+    verification_ms: int = 0
+    llm_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    model_used: str = ""
+    fallback_used: bool = False
+
+
+@dataclass(slots=True)
 class PRReport:
     verdict: Literal["PASS", "CHANGES_REQUESTED"]
     markdown: str
@@ -130,3 +142,4 @@ class PRReport:
     verification: VerificationResult
     risk: RiskAssessment | None = None
     sarif: dict = field(default_factory=dict)
+    telemetry: PipelineTelemetry | None = None

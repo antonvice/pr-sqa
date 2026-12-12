@@ -55,6 +55,45 @@ _SENSITIVE_PATH_TOKENS = (
 )
 
 
+def _is_suppressed_by_comment(source_lines: list[str], lineno: int | None, rule_id: str) -> bool:
+    if not lineno or lineno < 1:
+        return False
+    check_indices = [lineno - 1]
+    if lineno >= 2:
+        check_indices.append(lineno - 2)
+    for idx in check_indices:
+        if 0 <= idx < len(source_lines):
+            text = source_lines[idx]
+            match = re.search(r"#\s*pr-sqa:\s*ignore(?:\[([^\]]+)\])?", text, re.IGNORECASE)
+            if match:
+                rules_raw = match.group(1)
+                if not rules_raw:
+                    return True
+                allowed = {r.strip().upper() for r in rules_raw.split(",")}
+                if rule_id.upper() in allowed:
+                    return True
+    return False
+
+
+def _filter_suppressed(repo_root: Path, findings: list[Finding]) -> list[Finding]:
+    line_cache: dict[str, list[str]] = {}
+    kept: list[Finding] = []
+    for f in findings:
+        if f.line is None:
+            kept.append(f)
+            continue
+        if f.file_path not in line_cache:
+            target = repo_root / f.file_path
+            line_cache[f.file_path] = (
+                target.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if target.is_file()
+                else []
+            )
+        if not _is_suppressed_by_comment(line_cache[f.file_path], f.line, f.rule_id):
+            kept.append(f)
+    return kept
+
+
 def run_static_checks(repo_root: Path, diff: DiffBundle) -> list[Finding]:
     """Run deterministic security, AST hygiene, and complexity checks scoped strictly to changed code."""
     findings: list[Finding] = []
@@ -78,7 +117,7 @@ def run_static_checks(repo_root: Path, diff: DiffBundle) -> list[Finding]:
                 rule_id="PR-LARGE-DIFF",
             )
         )
-    return findings
+    return _filter_suppressed(repo_root, findings)
 
 
 def _scan_diff_hunks(fdiff: FileDiff) -> list[Finding]:

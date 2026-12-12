@@ -29,6 +29,10 @@ class LLMConfig:
     temperature: float = 0.1
     timeout_seconds: int = 60
     max_retries: int = 1
+    fallback_provider: str = ""
+    fallback_model: str = ""
+    fallback_base_url: str = ""
+    fallback_api_key: str = ""
 
 
 @dataclass(slots=True)
@@ -81,6 +85,8 @@ class ReviewConfig:
     block_on_security_critical: bool = True
     block_on_style_or_optimization: bool = False
     post_inline_comments: bool = False
+    ignore_rules: list[str] = field(default_factory=list)
+    custom_instructions: str = ""
 
 
 @dataclass(slots=True)
@@ -113,6 +119,10 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         temperature=float(llm_raw.get("temperature", 0.1)),
         timeout_seconds=int(llm_raw.get("timeout_seconds", 60)),
         max_retries=int(llm_raw.get("max_retries", 1)),
+        fallback_provider=os.getenv("PR_SQA_LLM_FALLBACK_PROVIDER") or llm_raw.get("fallback_provider", ""),
+        fallback_model=os.getenv("PR_SQA_LLM_FALLBACK_MODEL") or llm_raw.get("fallback_model", ""),
+        fallback_base_url=os.getenv("PR_SQA_LLM_FALLBACK_BASE_URL") or llm_raw.get("fallback_base_url", ""),
+        fallback_api_key=os.getenv("PR_SQA_LLM_FALLBACK_API_KEY") or llm_raw.get("fallback_api_key", ""),
     )
 
     context = ContextConfig(
@@ -165,6 +175,8 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         block_on_security_critical=bool(review_raw.get("block_on_security_critical", True)),
         block_on_style_or_optimization=bool(review_raw.get("block_on_style_or_optimization", False)),
         post_inline_comments=bool(review_raw.get("post_inline_comments", False)),
+        ignore_rules=list(review_raw.get("ignore_rules", [])),
+        custom_instructions=str(review_raw.get("custom_instructions", "")),
     )
 
     return PRSqaConfig(llm=llm, context=context, tests=tests, runner=runner, review=review)

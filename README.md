@@ -28,7 +28,7 @@ pr-sqa/
 ├── pr-sqa.toml                    # Configuration (LLM, context, runner, policy)
 ├── pyproject.toml                 # Package & CLI (`pr-sqa`)
 ├── src/pr_sqa/
-│   ├── cli.py                     # CLI: `pr-sqa init`, `pr-sqa run`, `pr-sqa reply`, `pr-sqa doctor`
+│   ├── cli.py                     # CLI: `pr-sqa init`, `pr-sqa run`, `pr-sqa reply`, `pr-sqa doctor`, `pr-sqa clean`
 │   ├── config.py                  # TOML + env config loader
 │   ├── models.py                  # Typed stage contracts
 │   ├── templates.py               # Embedded GitHub/GitLab CI, TOML & pre-push hook templates
