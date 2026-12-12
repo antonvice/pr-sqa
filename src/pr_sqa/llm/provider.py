@@ -53,6 +53,14 @@ class MockLLMProvider:
         except json.JSONDecodeError:
             payload = {}
 
+        if "reply_to_lead" in system_prompt:
+            question = payload.get("question", "")
+            files = [f.get("path") for f in payload.get("changed_files", [])]
+            return {
+                "answer": f"Mock PR SQA reply for `{question}` covering {', '.join(files) or 'current diff'}.",
+                "referenced_files": files[:5],
+            }
+
         if "synthesize_tests" in system_prompt:
             changed = payload.get("changed_files", [])
             scope = ", ".join(changed[:3]) if changed else "diff"

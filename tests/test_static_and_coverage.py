@@ -1,11 +1,13 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from pr_sqa.config import RunnerConfig
+from pr_sqa.context.collector import _read_co_change_coupling
 from pr_sqa.context.diff_parser import parse_unified_diff
 from pr_sqa.context.static_checks import assess_pr_risk, run_static_checks
-from pr_sqa.models import CallGraphImpact
+from pr_sqa.models import CallGraphImpact, FileDiff
 from pr_sqa.pipeline.coverage_tracker import measure_diff_line_coverage
 
 
@@ -15,9 +17,16 @@ class TestStaticAndCoverage(unittest.TestCase):
             root = Path(tmp)
             app = root / "auth_service.py"
             app.write_text(
-                "import subprocess\n\n"
+                "import os\nimport subprocess\nimport unused_mod\n\n"
                 "def login(user, items=[]):\n"
+                "    if user:\n"
+                "        if items:\n"
+                "            for i in items:\n"
+                "                while i:\n"
+                "                    if i > 0:\n"
+                "                        break\n"
                 "    breakpoint()\n"
+                "    os.system(user)\n"
                 "    return subprocess.run(user, shell=True)\n",
                 encoding="utf-8",
             )
@@ -26,11 +35,20 @@ class TestStaticAndCoverage(unittest.TestCase):
                 "new file mode 100644\n"
                 "--- /dev/null\n"
                 "+++ b/auth_service.py\n"
-                "@@ -0,0 +1,6 @@\n"
+                "@@ -0,0 +1,14 @@\n"
+                "+import os\n"
                 "+import subprocess\n"
+                "+import unused_mod\n"
                 "+AWS_KEY = 'AKIA1234567890ABCDEF'\n"
                 "+def login(user, items=[]):\n"
+                "+    if user:\n"
+                "+        if items:\n"
+                "+            for i in items:\n"
+                "+                while i:\n"
+                "+                    if i > 0:\n"
+                "+                        break\n"
                 "+    breakpoint()\n"
+                "+    os.system(user)\n"
                 "+    return subprocess.run(user, shell=True)\n"
             )
             diff = parse_unified_diff(raw_diff)
@@ -39,8 +57,11 @@ class TestStaticAndCoverage(unittest.TestCase):
 
             self.assertIn("SEC-AWS-KEY", rules)
             self.assertIn("SEC-SHELL-TRUE", rules)
+            self.assertIn("SEC-OS-SYSTEM", rules)
             self.assertIn("PY-DEBUG-LEFTOVER", rules)
             self.assertIn("PY-MUTABLE-DEFAULT", rules)
+            self.assertIn("PY-UNUSED-IMPORT", rules)
+            self.assertIn("PY-DEEP-NESTING", rules)
 
             risk = assess_pr_risk(diff, CallGraphImpact(impacted_files=["auth_service.py"]), findings)
             self.assertEqual(risk.level, "HIGH")
@@ -84,6 +105,25 @@ class TestStaticAndCoverage(unittest.TestCase):
             self.assertEqual(cov.total_executable_lines, 3)
             self.assertEqual(cov.covered_lines, 2)
             self.assertEqual(cov.uncovered_by_file.get("calc.py"), [4])
+
+    def test_co_change_coupling_detects_companion_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+
+            for i in range(3):
+                (repo / "models.py").write_text(f"VERSION = {i}\n", encoding="utf-8")
+                (repo / "schema.sql").write_text(f"-- v{i}\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-m", f"bump {i}"], cwd=repo, check=True, capture_output=True)
+
+            coupled = _read_co_change_coupling(
+                repo,
+                [FileDiff(path="models.py", status="modified", added_lines=1, removed_lines=1)],
+            )
+            self.assertEqual(coupled.get("schema.sql"), 1.0)
 
 
 if __name__ == "__main__":

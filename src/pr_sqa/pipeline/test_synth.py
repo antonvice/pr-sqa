@@ -92,6 +92,7 @@ def synthesize_tests(
         "impacted_signatures": ctx.call_graph.impacted_signatures,
         "raw_diff": ctx.diff.raw_diff[:12000],
         "synthesize_benchmarks": cfg.synthesize_benchmarks,
+        "lead_test_request": ctx.telemetry_summary.get("lead_test_request", ""),
     }
 
     raw = llm.complete_json(_SYSTEM_PROMPT, json.dumps(user_payload))

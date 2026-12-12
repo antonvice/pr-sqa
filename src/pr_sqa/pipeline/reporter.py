@@ -46,10 +46,7 @@ def build_sarif(analysis: AnalysisResult) -> dict:
         if f.line and f.line > 0:
             loc["physicalLocation"]["region"] = {"startLine": f.line}
 
-        msg = f.explanation
-        if f.suggestion:
-            msg = f"{msg} Suggestion: {f.suggestion}"
-
+        msg = f"{f.explanation} Suggestion: {f.suggestion}" if f.suggestion else f.explanation
         results.append(
             {
                 "ruleId": rule_id,
@@ -64,17 +61,78 @@ def build_sarif(analysis: AnalysisResult) -> dict:
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "runs": [
             {
-                "tool": {
-                    "driver": {
-                        "name": "pr-sqa",
-                        "version": __version__,
-                        "rules": list(rules.values()),
-                    }
-                },
+                "tool": {"driver": {"name": "pr-sqa", "version": __version__, "rules": list(rules.values())}},
                 "results": results,
             }
         ],
     }
+
+
+def _render_suites_and_benchmarks(verification: VerificationResult) -> list[str]:
+    lines = [
+        "",
+        "### Verification Suites",
+        "| Suite | Mode | Status | Duration |",
+        "| --- | --- | --- | --- |",
+    ]
+    for suite in verification.suites:
+        badge = "PASS" if suite.passed else f"FAIL (exit {suite.exit_code})"
+        lines.append(f"| `{suite.name}` | `{verification.mode}` | {badge} | {suite.duration_seconds}s |")
+
+    failed_runs = [s for s in verification.suites if not s.passed]
+    if failed_runs:
+        lines.extend(["", "### Failure Details"])
+        for suite in failed_runs:
+            lines.extend(_render_failure_details(suite))
+
+    if verification.benchmarks:
+        lines.extend(
+            [
+                "",
+                "### Benchmarks",
+                "| Benchmark | Mode | Status | Duration | Baseline Delta |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for bench in verification.benchmarks:
+            badge = "OK" if bench.passed else f"FAIL (exit {bench.exit_code})"
+            delta = bench.regression_note or "-"
+            lines.append(
+                f"| `{bench.name}` | `{verification.mode}` | {badge} | {bench.duration_seconds}s | {delta} |"
+            )
+
+    if verification.coverage and verification.coverage.uncovered_by_file:
+        lines.extend(["", "### Uncovered Added Lines"])
+        for rel_path, missed in verification.coverage.uncovered_by_file.items():
+            preview = ", ".join(str(n) for n in missed[:15])
+            suffix = "..." if len(missed) > 15 else ""
+            lines.append(f"- `{rel_path}`: lines {preview}{suffix}")
+
+    return lines
+
+
+def _render_findings_sections(
+    artifacts: list[GeneratedArtifact],
+    blocking_findings: list[Finding],
+    advisory_findings: list[Finding],
+) -> list[str]:
+    lines: list[str] = []
+    if artifacts:
+        lines.extend(["", "### Synthesized Tests & Benchmarks"])
+        for art in artifacts:
+            lines.append(f"- `{art.path}` (`{art.kind}`, `{art.persistence}`): {art.rationale}")
+
+    if blocking_findings:
+        lines.extend(["", "### Blocking Issues"])
+        for f in blocking_findings:
+            lines.extend(_format_finding(f, prefix="Fix"))
+
+    if advisory_findings:
+        lines.extend(["", "### Non-Blocking Suggestions (Conciseness & Optimization)"])
+        for f in advisory_findings:
+            lines.extend(_format_finding(f, prefix="Idea"))
+
+    return lines
 
 
 def build_report(
@@ -114,62 +172,14 @@ def build_report(
     if ctx.risk and ctx.risk.reasons:
         lines.append(f"**Risk signals:** {'; '.join(ctx.risk.reasons)}")
 
-    lines.extend(
-        [
-            "",
-            "### Verification Suites",
-            "| Suite | Mode | Status | Duration |",
-            "| --- | --- | --- | --- |",
-        ]
-    )
-
-    for suite in verification.suites:
-        badge = "PASS" if suite.passed else f"FAIL (exit {suite.exit_code})"
-        lines.append(f"| `{suite.name}` | `{verification.mode}` | {badge} | {suite.duration_seconds}s |")
-
-    failed_runs = [s for s in verification.suites if not s.passed]
-    if failed_runs:
-        lines.extend(["", "### Failure Details"])
-        for suite in failed_runs:
-            lines.extend(_render_failure_details(suite))
-
-    if verification.benchmarks:
-        lines.extend(
-            [
-                "",
-                "### Benchmarks",
-                "| Benchmark | Mode | Status | Duration | Baseline Delta |",
-                "| --- | --- | --- | --- | --- |",
-            ]
+    if ctx.co_changed_files:
+        companions = ", ".join(
+            f"`{path}` ({int(ratio * 100)}%)" for path, ratio in list(ctx.co_changed_files.items())[:5]
         )
-        for bench in verification.benchmarks:
-            badge = "OK" if bench.passed else f"FAIL (exit {bench.exit_code})"
-            delta = bench.regression_note or "-"
-            lines.append(
-                f"| `{bench.name}` | `{verification.mode}` | {badge} | {bench.duration_seconds}s | {delta} |"
-            )
+        lines.append(f"**Historical companion files (untouched in PR):** {companions}")
 
-    if verification.coverage and verification.coverage.uncovered_by_file:
-        lines.extend(["", "### Uncovered Added Lines"])
-        for rel_path, missed in verification.coverage.uncovered_by_file.items():
-            preview = ", ".join(str(n) for n in missed[:15])
-            suffix = "..." if len(missed) > 15 else ""
-            lines.append(f"- `{rel_path}`: lines {preview}{suffix}")
-
-    if artifacts:
-        lines.extend(["", "### Synthesized Tests & Benchmarks"])
-        for art in artifacts:
-            lines.append(f"- `{art.path}` (`{art.kind}`, `{art.persistence}`): {art.rationale}")
-
-    if blocking_findings:
-        lines.extend(["", "### Blocking Issues"])
-        for f in blocking_findings:
-            lines.extend(_format_finding(f, prefix="Fix"))
-
-    if advisory_findings:
-        lines.extend(["", "### Non-Blocking Suggestions (Conciseness & Optimization)"])
-        for f in advisory_findings:
-            lines.extend(_format_finding(f, prefix="Idea"))
+    lines.extend(_render_suites_and_benchmarks(verification))
+    lines.extend(_render_findings_sections(artifacts, blocking_findings, advisory_findings))
 
     return PRReport(
         verdict=verdict,
@@ -194,9 +204,7 @@ def _format_finding(f: Finding, prefix: str) -> list[str]:
 def _render_failure_details(suite: SuiteRunResult) -> list[str]:
     tail = "\n".join(
         ((suite.stderr or "") + "\n" + (suite.stdout or "")).strip().splitlines()[-30:]
-    )
-    if not tail:
-        tail = "(no output captured)"
+    ) or "(no output captured)"
     return [
         f"<details><summary><code>{suite.name}</code> output</summary>",
         "",
@@ -207,8 +215,8 @@ def _render_failure_details(suite: SuiteRunResult) -> list[str]:
     ]
 
 
-def publish_github_comment(markdown: str) -> bool:
-    """Upsert the PR SQA report comment on GitHub so re-runs update in place."""
+def publish_github_comment(markdown: str, upsert: bool = True) -> bool:
+    """Post or upsert the PR SQA report comment on GitHub."""
     token = os.getenv("GITHUB_TOKEN", "")
     repo = os.getenv("GITHUB_REPOSITORY", "")
     pr_number = os.getenv("PR_NUMBER", "")
@@ -222,14 +230,14 @@ def publish_github_comment(markdown: str) -> bool:
         "X-GitHub-Api-Version": "2022-11-28",
     }
     base_api = f"https://api.github.com/repos/{repo}/issues"
-    existing_id = _find_existing_comment_id(f"{base_api}/{pr_number}/comments?per_page=100", headers)
+    existing_id = (
+        _find_existing_comment_id(f"{base_api}/{pr_number}/comments?per_page=100", headers)
+        if upsert
+        else None
+    )
 
-    if existing_id is not None:
-        target_url = f"{base_api}/comments/{existing_id}"
-        method = "PATCH"
-    else:
-        target_url = f"{base_api}/{pr_number}/comments"
-        method = "POST"
+    target_url = f"{base_api}/comments/{existing_id}" if existing_id is not None else f"{base_api}/{pr_number}/comments"
+    method = "PATCH" if existing_id is not None else "POST"
 
     req = urllib.request.Request(
         target_url,
@@ -257,21 +265,12 @@ def publish_github_inline_comments(report: PRReport, diff: DiffBundle) -> bool:
     added_by_file = {f.path: set(f.added_line_numbers) for f in diff.files}
     inline_comments: list[dict] = []
     for finding in report.analysis.findings:
-        if finding.line is None:
-            continue
-        if finding.line not in added_by_file.get(finding.file_path, set()):
+        if finding.line is None or finding.line not in added_by_file.get(finding.file_path, set()):
             continue
         body = f"**[{finding.category}] {finding.summary}**\n\n{finding.explanation}"
         if finding.suggestion:
             body += f"\n\n*Suggestion:* {finding.suggestion}"
-        inline_comments.append(
-            {
-                "path": finding.file_path,
-                "line": finding.line,
-                "side": "RIGHT",
-                "body": body,
-            }
-        )
+        inline_comments.append({"path": finding.file_path, "line": finding.line, "side": "RIGHT", "body": body})
 
     if not inline_comments:
         return True

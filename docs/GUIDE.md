@@ -50,7 +50,8 @@ This creates and updates three things automatically:
 3. **`.gitignore`** — appends `.pr-sqa/` so ephemeral generated tests never pollute `git status`.
 
 Useful flags for `pr-sqa init`:
-- `--no-ci`: skip generating `.github/workflows/pr-sqa.yml` (useful if you use GitLab CI, Jenkins, or local runs only).
+- `--ci github|gitlab|both|none`: choose GitHub Actions, GitLab CI (`.gitlab-ci.yml`), both, or skip CI files (`--no-ci` is an alias for `--ci none`).
+- `--with-hook`: install a local `.git/hooks/pre-push` hook running ephemeral PR SQA checks before pushing.
 - `--force`: overwrite existing `pr-sqa.toml` and workflow files.
 
 ### Step 3: Verify Environment Readiness
@@ -201,7 +202,10 @@ When a developer opens or updates a Pull Request:
 
 - **`PASS`**: All test suites passed, no critical correctness or security flaws were found. **Style, conciseness, and optimization comments never fail a working PR** — they appear under *Non-Blocking Suggestions* so the team stays fast without chasing perfection.
 - **`CHANGES_REQUESTED`**: A test suite failed (with collapsible failure output attached) or a blocking correctness/security issue was flagged.
-- **Tech Lead Decision**: Review the report summary, merge directly on `PASS`, or tag the developer / coding agent on specific suggestions you want addressed.
+- **Tech Lead Decision & Interactive `@pr-sqa` Commands**: Review the report summary, merge directly on `PASS`, or comment directly on the PR:
+  - `@pr-sqa rerun` — re-runs the full verification pipeline and updates the report.
+  - `@pr-sqa add-test <scenario>` — synthesizes and executes a new targeted test for the requested edge case.
+  - `@pr-sqa <question>` — asks PR SQA to explain a diff, blast radius, or finding using full call-graph context.
 
 ### 4. Handling Model Deprecation or Provider Switches
 

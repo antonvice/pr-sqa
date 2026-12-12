@@ -40,11 +40,15 @@ mode = "local"
 docker_image = "{docker_image}"
 dockerfile = "docker/Dockerfile.runner"
 docker_network = "none"
+auto_build_docker = true
 unit_test_cmd = "{unit_test_cmd}"
 integration_test_cmd = "{integration_test_cmd}"
 cpu_limit = "2.0"
 memory_limit = "2g"
 timeout_seconds = 600
+fail_fast = false
+parallel_suites = false
+run_affected_first = true
 measure_diff_coverage = true
 benchmark_baseline_path = ".pr-sqa/baselines/benchmarks.json"
 benchmark_regression_pct = 35.0
@@ -63,6 +67,8 @@ CUSTOMER_WORKFLOW_YML = """name: PR SQA Verification
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
@@ -70,6 +76,7 @@ permissions:
 
 jobs:
   pr-sqa:
+    if: github.event_name == 'pull_request' || (github.event.issue.pull_request != null && contains(github.event.comment.body, '@pr-sqa'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -92,6 +99,7 @@ jobs:
         run: docker build -t pr-sqa-runner:latest -f docker/Dockerfile.runner .
 
       - name: Run PR SQA pipeline
+        if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -106,4 +114,52 @@ jobs:
             --base "${{ github.event.pull_request.base.sha }}" \\
             --head "${{ github.event.pull_request.head.sha }}" \\
             --post-comment
+
+      - name: Handle @pr-sqa reply comment
+        if: github.event_name == 'issue_comment'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          PR_SQA_COMMENT_BODY: ${{ github.event.comment.body }}
+          PR_SQA_LLM_PROVIDER: ${{ vars.PR_SQA_LLM_PROVIDER || 'mock' }}
+          PR_SQA_LLM_MODEL: ${{ vars.PR_SQA_LLM_MODEL || 'llama3.1:8b' }}
+          PR_SQA_LLM_BASE_URL: ${{ vars.PR_SQA_LLM_BASE_URL || 'http://localhost:11434/v1' }}
+          PR_SQA_LLM_API_KEY: ${{ secrets.PR_SQA_LLM_API_KEY }}
+          PR_SQA_RUNNER_MODE: ${{ vars.PR_SQA_RUNNER_MODE || 'local' }}
+        run: |
+          git fetch origin "refs/pull/${{ github.event.issue.number }}/head:pr-head"
+          pr-sqa reply \\
+            --base "origin/${{ github.event.repository.default_branch }}" \\
+            --head "pr-head" \\
+            --comment "$PR_SQA_COMMENT_BODY" \\
+            --post-comment
+"""
+
+GITLAB_CI_YML = """stages:
+  - verify
+
+pr_sqa:
+  stage: verify
+  image: python:3.12-slim
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    GIT_DEPTH: "0"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+    - pip install --no-cache-dir "${PR_SQA_PACKAGE_SPEC:-git+https://github.com/YOUR_ORG/pr-sqa.git}"
+  script:
+    - pr-sqa run --base "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --head "HEAD" --format markdown --output .pr-sqa/report.md
+  artifacts:
+    when: always
+    paths:
+      - .pr-sqa/report.md
+"""
+
+PRE_PUSH_HOOK = """#!/usr/bin/env sh
+# Installed by `pr-sqa init --with-hook`
+set -e
+echo "[pr-sqa] Running local ephemeral pre-push verification..."
+pr-sqa run --base HEAD~1 --head HEAD --ephemeral
 """

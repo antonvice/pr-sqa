@@ -47,16 +47,27 @@ class TestCallGraph(unittest.TestCase):
                 "package main\n\nfunc runJob(id string) {\n  computeDiscount(10)\n}\n",
                 encoding="utf-8",
             )
+            (root / "lib.rs").write_text(
+                "pub fn verify_cart() {\n  computeDiscount(5);\n}\n",
+                encoding="utf-8",
+            )
+            (root / "tests").mkdir()
+            (root / "tests" / "test_pricing.py").write_text(
+                "def test_ok():\n    pass\n",
+                encoding="utf-8",
+            )
 
             first = CallGraphIndex()
             first.index_repository(root, use_cache=True)
-            self.assertTrue((root / ".pr-sqa/cache/callgraph_v1.json").exists())
+            self.assertTrue((root / ".pr-sqa/cache/callgraph_v2.json").exists())
 
             second = CallGraphIndex()
             second.index_repository(root, use_cache=True)
             impact = second.analyze_impact(["pricing.ts"], max_depth=2)
             self.assertIn("cart.ts", impact.impacted_files)
             self.assertIn("worker.go", impact.impacted_files)
+            self.assertIn("lib.rs", impact.impacted_files)
+            self.assertIn("tests/test_pricing.py", impact.affected_test_files)
 
 
 if __name__ == "__main__":

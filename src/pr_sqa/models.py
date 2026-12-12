@@ -36,6 +36,7 @@ class CallGraphImpact:
     upstream_callees: dict[str, list[str]] = field(default_factory=dict)
     impacted_files: list[str] = field(default_factory=list)
     impacted_signatures: dict[str, str] = field(default_factory=dict)
+    affected_test_files: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -64,6 +65,8 @@ class ContextBundle:
     call_graph: CallGraphImpact
     recent_commits: list[str] = field(default_factory=list)
     file_history: dict[str, list[str]] = field(default_factory=dict)
+    co_changed_files: dict[str, float] = field(default_factory=dict)
+    dependency_changes: list[str] = field(default_factory=list)
     doc_snippets: dict[str, str] = field(default_factory=dict)
     telemetry_summary: dict[str, str] = field(default_factory=dict)
     static_findings: list[Finding] = field(default_factory=list)

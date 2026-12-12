@@ -61,11 +61,15 @@ class RunnerConfig:
     docker_image: str = "pr-sqa-runner:latest"
     dockerfile: str = "docker/Dockerfile.runner"
     docker_network: str = "none"
+    auto_build_docker: bool = True
     unit_test_cmd: str = "python3 -m unittest discover -s tests"
     integration_test_cmd: str = "python3 -m unittest discover -s tests"
     cpu_limit: str = "2.0"
     memory_limit: str = "2g"
     timeout_seconds: int = 600
+    fail_fast: bool = False
+    parallel_suites: bool = False
+    run_affected_first: bool = True
     measure_diff_coverage: bool = True
     benchmark_baseline_path: str = ".pr-sqa/baselines/benchmarks.json"
     benchmark_regression_pct: float = 35.0
@@ -138,6 +142,7 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         docker_image=str(runner_raw.get("docker_image", "pr-sqa-runner:latest")),
         dockerfile=str(runner_raw.get("dockerfile", "docker/Dockerfile.runner")),
         docker_network=os.getenv("PR_SQA_RUNNER_NETWORK") or str(runner_raw.get("docker_network", "none")),
+        auto_build_docker=bool(runner_raw.get("auto_build_docker", True)),
         unit_test_cmd=str(runner_raw.get("unit_test_cmd", "python3 -m unittest discover -s tests")),
         integration_test_cmd=str(
             runner_raw.get("integration_test_cmd", "python3 -m unittest discover -s tests")
@@ -145,6 +150,9 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         cpu_limit=str(runner_raw.get("cpu_limit", "2.0")),
         memory_limit=str(runner_raw.get("memory_limit", "2g")),
         timeout_seconds=int(runner_raw.get("timeout_seconds", 600)),
+        fail_fast=bool(runner_raw.get("fail_fast", False)),
+        parallel_suites=bool(runner_raw.get("parallel_suites", False)),
+        run_affected_first=bool(runner_raw.get("run_affected_first", True)),
         measure_diff_coverage=bool(runner_raw.get("measure_diff_coverage", True)),
         benchmark_baseline_path=str(
             runner_raw.get("benchmark_baseline_path", ".pr-sqa/baselines/benchmarks.json")

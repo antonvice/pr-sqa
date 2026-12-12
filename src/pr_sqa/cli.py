@@ -7,6 +7,7 @@ import dataclasses
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -15,10 +16,16 @@ from pr_sqa import __version__
 from pr_sqa.config import load_config
 from pr_sqa.llm.provider import build_llm_provider
 from pr_sqa.pipeline.orchestrator import run_pipeline
-from pr_sqa.templates import CUSTOMER_WORKFLOW_YML, DEFAULT_CONFIG_TOML
+from pr_sqa.pipeline.responder import handle_pr_reply
+from pr_sqa.templates import (
+    CUSTOMER_WORKFLOW_YML,
+    DEFAULT_CONFIG_TOML,
+    GITLAB_CI_YML,
+    PRE_PUSH_HOOK,
+)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pr-sqa",
         description="Deterministic-first PR SQA pipeline (open-source CodeRabbit alternative).",
@@ -29,7 +36,18 @@ def main(argv: list[str] | None = None) -> int:
     init_p = sub.add_parser("init", help="Install pr-sqa config and CI workflow into a repository.")
     init_p.add_argument("--repo", default=".", help="Target git repository root.")
     init_p.add_argument("--force", action="store_true", help="Overwrite existing config/workflow files.")
-    init_p.add_argument("--no-ci", action="store_true", help="Skip creating .github/workflows/pr-sqa.yml.")
+    init_p.add_argument("--no-ci", action="store_true", help="Alias for --ci none.")
+    init_p.add_argument(
+        "--ci",
+        choices=["github", "gitlab", "both", "none"],
+        default="github",
+        help="CI workflow template to install.",
+    )
+    init_p.add_argument(
+        "--with-hook",
+        action="store_true",
+        help="Install a local .git/hooks/pre-push hook running ephemeral PR SQA checks.",
+    )
 
     run_p = sub.add_parser("run", help="Run the full PR SQA pipeline on a git diff range.")
     run_p.add_argument("--repo", default=".", help="Path to git repository root.")
@@ -39,63 +57,100 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--provider", default=None, help="Override configured LLM provider.")
     run_p.add_argument("--model", default=None, help="Override configured LLM model.")
     run_p.add_argument("--mode", choices=["local", "docker"], default=None, help="Override runner mode.")
-    run_p.add_argument(
-        "--ephemeral",
-        action="store_true",
-        help="Force synthesized tests into the ephemeral directory (ideal for local pre-push runs).",
-    )
+    run_p.add_argument("--ephemeral", action="store_true", help="Force synthesized tests into ephemeral dir.")
+    run_p.add_argument("--fail-fast", action="store_true", help="Abort remaining suites on first failure.")
+    run_p.add_argument("--parallel-suites", action="store_true", help="Run test suites concurrently.")
     run_p.add_argument("--format", choices=["markdown", "json", "sarif"], default="markdown", help="Output format.")
     run_p.add_argument("--output", default=None, help="Optional file path to write report.")
     run_p.add_argument("--post-comment", action="store_true", help="Post/update report on GitHub PR.")
 
+    reply_p = sub.add_parser("reply", help="Respond to an @pr-sqa lead/developer PR comment.")
+    reply_p.add_argument("--repo", default=".", help="Path to git repository root.")
+    reply_p.add_argument("--base", default="HEAD~1", help="Base git ref.")
+    reply_p.add_argument("--head", default="HEAD", help="Head git ref.")
+    reply_p.add_argument("--comment", default=None, help="Comment body mentioning @pr-sqa.")
+    reply_p.add_argument("--comment-file", default=None, help="File containing comment body.")
+    reply_p.add_argument("--config", default=None, help="Optional path to pr-sqa.toml.")
+    reply_p.add_argument("--post-comment", action="store_true", help="Post reply to GitHub PR.")
+
     doc_p = sub.add_parser("doctor", help="Check git, python, docker, config, and optional LLM readiness.")
     doc_p.add_argument("--repo", default=".", help="Path to git repository root.")
     doc_p.add_argument("--check-llm", action="store_true", help="Verify live LLM connectivity.")
+    return parser
 
-    args = parser.parse_args(argv)
 
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
     if args.command == "init":
-        return _cmd_init(Path(args.repo).resolve(), force=args.force, with_ci=not args.no_ci)
-
+        ci_choice = "none" if args.no_ci else args.ci
+        return _cmd_init(Path(args.repo).resolve(), force=args.force, ci_provider=ci_choice, with_hook=args.with_hook)
     if args.command == "doctor":
         return _cmd_doctor(Path(args.repo).resolve(), check_llm=args.check_llm)
-
+    if args.command == "reply":
+        return _cmd_reply(args)
     if args.command == "run":
-        repo_root = Path(args.repo).resolve()
-        cfg_path = Path(args.config).resolve() if args.config else None
-        cfg = load_config(repo_root, cfg_path)
-        if args.provider:
-            cfg.llm.provider = args.provider
-        if args.model:
-            cfg.llm.model = args.model
-        if args.mode:
-            cfg.runner.mode = args.mode
-        if args.ephemeral:
-            cfg.tests.persistence_mode = "ephemeral"
-
-        report = run_pipeline(
-            repo_root=repo_root,
-            base_ref=args.base,
-            head_ref=args.head,
-            config=cfg,
-            post_comment=args.post_comment,
-        )
-
-        if args.format == "json":
-            rendered = json.dumps(dataclasses.asdict(report), indent=2)
-        elif args.format == "sarif":
-            rendered = json.dumps(report.sarif, indent=2)
-        else:
-            rendered = report.markdown
-        if args.output:
-            out_path = Path(args.output)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(rendered + "\n", encoding="utf-8")
-
-        print(rendered)
-        return 0 if report.verdict == "PASS" else 1
-
+        return _cmd_run(args)
     return 2
+
+
+def _cmd_reply(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).resolve()
+    cfg_path = Path(args.config).resolve() if args.config else None
+    cfg = load_config(repo_root, cfg_path)
+    body = args.comment or (Path(args.comment_file).read_text(encoding="utf-8") if args.comment_file else "")
+    if not body:
+        print("Error: provide --comment or --comment-file", file=sys.stderr)
+        return 2
+    reply_md = handle_pr_reply(
+        repo_root=repo_root,
+        comment_body=body,
+        base_ref=args.base,
+        head_ref=args.head,
+        config=cfg,
+        post_comment=args.post_comment,
+    )
+    print(reply_md)
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).resolve()
+    cfg_path = Path(args.config).resolve() if args.config else None
+    cfg = load_config(repo_root, cfg_path)
+    if args.provider:
+        cfg.llm.provider = args.provider
+    if args.model:
+        cfg.llm.model = args.model
+    if args.mode:
+        cfg.runner.mode = args.mode
+    if args.ephemeral:
+        cfg.tests.persistence_mode = "ephemeral"
+    if args.fail_fast:
+        cfg.runner.fail_fast = True
+    if args.parallel_suites:
+        cfg.runner.parallel_suites = True
+
+    report = run_pipeline(
+        repo_root=repo_root,
+        base_ref=args.base,
+        head_ref=args.head,
+        config=cfg,
+        post_comment=args.post_comment,
+    )
+    if args.format == "json":
+        rendered = json.dumps(dataclasses.asdict(report), indent=2)
+    elif args.format == "sarif":
+        rendered = json.dumps(report.sarif, indent=2)
+    else:
+        rendered = report.markdown
+
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+
+    print(rendered)
+    return 0 if report.verdict == "PASS" else 1
 
 
 def _detect_stack(repo_root: Path) -> tuple[str, str]:
@@ -109,10 +164,12 @@ def _detect_stack(repo_root: Path) -> tuple[str, str]:
         return "npm test", "node:22-slim"
     if (repo_root / "go.mod").exists():
         return "go test ./...", "golang:1.23"
+    if (repo_root / "Cargo.toml").exists():
+        return "cargo test", "rust:1.83-slim"
     return "python3 -m unittest discover -s tests", "pr-sqa-runner:latest"
 
 
-def _cmd_init(repo_root: Path, force: bool, with_ci: bool) -> int:
+def _cmd_init(repo_root: Path, force: bool, ci_provider: str, with_hook: bool) -> int:
     repo_root.mkdir(parents=True, exist_ok=True)
     test_cmd, docker_image = _detect_stack(repo_root)
 
@@ -130,7 +187,7 @@ def _cmd_init(repo_root: Path, force: bool, with_ci: bool) -> int:
     else:
         print(f"Skipped {cfg_file} (already exists; pass --force to overwrite)")
 
-    if with_ci:
+    if ci_provider in {"github", "both"}:
         wf_file = repo_root / ".github" / "workflows" / "pr-sqa.yml"
         if not wf_file.exists() or force:
             wf_file.parent.mkdir(parents=True, exist_ok=True)
@@ -138,6 +195,23 @@ def _cmd_init(repo_root: Path, force: bool, with_ci: bool) -> int:
             print(f"Created {wf_file}")
         else:
             print(f"Skipped {wf_file} (already exists; pass --force to overwrite)")
+
+    if ci_provider in {"gitlab", "both"}:
+        gl_file = repo_root / ".gitlab-ci.yml"
+        if not gl_file.exists() or force:
+            gl_file.write_text(GITLAB_CI_YML, encoding="utf-8")
+            print(f"Created {gl_file}")
+        else:
+            print(f"Skipped {gl_file} (already exists; pass --force to overwrite)")
+
+    if with_hook:
+        hooks_dir = repo_root / ".git" / "hooks"
+        if hooks_dir.is_dir():
+            hook_file = hooks_dir / "pre-push"
+            if not hook_file.exists() or force:
+                hook_file.write_text(PRE_PUSH_HOOK, encoding="utf-8")
+                hook_file.chmod(hook_file.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+                print(f"Installed {hook_file}")
 
     gitignore = repo_root / ".gitignore"
     existing_gi = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""

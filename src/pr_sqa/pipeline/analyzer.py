@@ -66,6 +66,8 @@ def _build_budgeted_payload(ctx: ContextBundle, budget_chars: int = 24000) -> st
             {"rule_id": s.rule_id, "file": s.file_path, "line": s.line, "summary": s.summary}
             for s in ctx.static_findings
         ],
+        "co_changed_companions": ctx.co_changed_files,
+        "dependency_changes": ctx.dependency_changes,
         "file_history": ctx.file_history,
         "recent_commits": ctx.recent_commits[:10],
         "docs": {k: v[:1000] for k, v in list(ctx.doc_snippets.items())[:5]},

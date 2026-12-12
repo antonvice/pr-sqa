@@ -1,16 +1,57 @@
-"""Zero-dependency PR diff-line execution coverage using Python stdlib `trace`."""
+"""Zero-dependency PR diff-line execution coverage using Python stdlib `trace` (local & Docker)."""
 
 from __future__ import annotations
 
 import ast
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from pr_sqa.config import RunnerConfig
 from pr_sqa.models import DiffBundle, DiffCoverage
+
+_PROBE_SCRIPT = """
+import io, json, sys, trace, unittest
+from pathlib import Path
+
+repo = Path(sys.argv[1]).resolve()
+out = Path(sys.argv[2])
+mode = sys.argv[3]
+
+if str(repo) not in sys.path:
+    sys.path.insert(0, str(repo))
+src_dir = repo / "src"
+if src_dir.is_dir() and str(src_dir) not in sys.path:
+    sys.path.insert(0, str(src_dir))
+
+tracer = trace.Trace(count=True, trace=False, ignoredirs=[sys.prefix, sys.exec_prefix])
+if mode == "pytest":
+    import pytest
+    tracer.runfunc(pytest.main, ["-q"])
+else:
+    tests_dir = repo / "tests"
+    top_dir = str(repo) if (tests_dir / "__init__.py").exists() else str(tests_dir)
+    suite = unittest.defaultTestLoader.discover(start_dir=str(tests_dir), top_level_dir=top_dir)
+    runner = unittest.TextTestRunner(verbosity=0, stream=io.StringIO())
+    tracer.runfunc(runner.run, suite)
+
+results = tracer.results()
+hits = {}
+for (filename, lineno), count in results.counts.items():
+    if count <= 0:
+        continue
+    try:
+        rel = Path(filename).resolve().relative_to(repo).as_posix()
+    except ValueError:
+        continue
+    hits.setdefault(rel, set()).add(lineno)
+
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps({k: sorted(v) for k, v in hits.items()}), encoding="utf-8")
+"""
 
 
 def _executable_added_lines(repo_root: Path, diff: DiffBundle) -> dict[str, set[int]]:
@@ -34,10 +75,8 @@ def _executable_added_lines(repo_root: Path, diff: DiffBundle) -> dict[str, set[
 
         exec_lines: set[int] = set()
         for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for stmt in _iter_body_statements(node.body):
-                exec_lines.add(stmt.lineno)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                exec_lines.update(stmt.lineno for stmt in _iter_body_statements(node.body))
 
         added_exec = set(fdiff.added_line_numbers) & exec_lines
         if added_exec:
@@ -66,58 +105,96 @@ def _iter_body_statements(body: list[ast.stmt]):
                 yield from _iter_body_statements(handler.body)
 
 
-def measure_diff_line_coverage(
+def _build_probe_command(
     repo_root: Path,
-    diff: DiffBundle,
     cfg: RunnerConfig,
-) -> DiffCoverage | None:
-    """Measure how many added executable Python lines in the PR are executed by tests."""
-    if not cfg.measure_diff_coverage or cfg.mode != "local":
-        return None
-    if "unittest" not in cfg.unit_test_cmd:
-        return None
-
-    targets = _executable_added_lines(repo_root, diff)
-    if not targets:
-        return None
-
-    out_file = repo_root / ".pr-sqa" / "coverage_hits.json"
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-
-    probe_script = (
-        "import io, json, sys, trace, unittest\n"
-        "from pathlib import Path\n"
-        "repo = Path(sys.argv[1]).resolve()\n"
-        "out = Path(sys.argv[2])\n"
-        "if str(repo) not in sys.path:\n"
-        "    sys.path.insert(0, str(repo))\n"
-        "tests_dir = repo / 'tests'\n"
-        "top_dir = str(repo) if (tests_dir / '__init__.py').exists() else str(tests_dir)\n"
-        "tracer = trace.Trace(count=True, trace=False, ignoredirs=[sys.prefix, sys.exec_prefix])\n"
-        "suite = unittest.defaultTestLoader.discover(start_dir=str(tests_dir), top_level_dir=top_dir)\n"
-        "runner = unittest.TextTestRunner(verbosity=0, stream=io.StringIO())\n"
-        "tracer.runfunc(runner.run, suite)\n"
-        "results = tracer.results()\n"
-        "hits = {}\n"
-        "for (filename, lineno), count in results.counts.items():\n"
-        "    if count <= 0:\n"
-        "        continue\n"
-        "    try:\n"
-        "        rel = Path(filename).resolve().relative_to(repo).as_posix()\n"
-        "    except ValueError:\n"
-        "        continue\n"
-        "    hits.setdefault(rel, set()).add(lineno)\n"
-        "out.write_text(json.dumps({k: sorted(v) for k, v in hits.items()}), encoding='utf-8')\n"
-    )
+    probe_file: Path,
+    out_file: Path,
+    probe_mode: str,
+) -> tuple[list[str], dict[str, str] | None] | None:
+    if cfg.mode == "docker":
+        if shutil.which("docker") is None:
+            return None
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            f"--network={cfg.docker_network}",
+            f"--cpus={cfg.cpu_limit}",
+            f"--memory={cfg.memory_limit}",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-v",
+            f"{repo_root}:/workspace",
+            "-w",
+            "/workspace",
+        ]
+        if hasattr(os, "getuid") and hasattr(os, "getgid"):
+            cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+        cmd.extend([cfg.docker_image, "python3", ".pr-sqa/cov_probe.py", "/workspace", "/workspace/.pr-sqa/coverage_hits.json", probe_mode])
+        return cmd, None
 
     env = os.environ.copy()
     src_dir = repo_root / "src"
     if src_dir.is_dir():
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else str(src_dir)
+    return [sys.executable, str(probe_file), str(repo_root), str(out_file), probe_mode], env
+
+
+def _compute_diff_coverage(targets: dict[str, set[int]], hits_raw: dict) -> DiffCoverage:
+    total_exec = 0
+    covered = 0
+    uncovered_by_file: dict[str, list[int]] = {}
+
+    for rel_path, expected_lines in sorted(targets.items()):
+        hit_lines = set(hits_raw.get(rel_path, []))
+        total_exec += len(expected_lines)
+        covered += len(expected_lines & hit_lines)
+        missed = sorted(expected_lines - hit_lines)
+        if missed:
+            uncovered_by_file[rel_path] = missed
+
+    pct = round((covered / total_exec) * 100.0, 1) if total_exec > 0 else 100.0
+    return DiffCoverage(
+        covered_lines=covered,
+        total_executable_lines=total_exec,
+        coverage_pct=pct,
+        uncovered_by_file=uncovered_by_file,
+    )
+
+
+def measure_diff_line_coverage(
+    repo_root: Path,
+    diff: DiffBundle,
+    cfg: RunnerConfig,
+) -> DiffCoverage | None:
+    """Measure how many added executable Python lines in the PR are executed by tests."""
+    if not cfg.measure_diff_coverage:
+        return None
+
+    probe_mode = "pytest" if "pytest" in cfg.unit_test_cmd else ("unittest" if "unittest" in cfg.unit_test_cmd else "")
+    if not probe_mode:
+        return None
+
+    targets = _executable_added_lines(repo_root, diff)
+    if not targets:
+        return None
+
+    probe_file = repo_root / ".pr-sqa" / "cov_probe.py"
+    out_file = repo_root / ".pr-sqa" / "coverage_hits.json"
+    probe_file.parent.mkdir(parents=True, exist_ok=True)
+    probe_file.write_text(_PROBE_SCRIPT.lstrip(), encoding="utf-8")
+
+    built = _build_probe_command(repo_root, cfg, probe_file, out_file, probe_mode)
+    if built is None:
+        return None
+    cmd, env = built
 
     proc = subprocess.run(
-        [sys.executable, "-c", probe_script, str(repo_root), str(out_file)],
+        cmd,
         cwd=str(repo_root),
         env=env,
         capture_output=True,
@@ -133,23 +210,4 @@ def measure_diff_line_coverage(
     except json.JSONDecodeError:
         return None
 
-    total_exec = 0
-    covered = 0
-    uncovered_by_file: dict[str, list[int]] = {}
-
-    for rel_path, expected_lines in sorted(targets.items()):
-        hit_lines = set(hits_raw.get(rel_path, []))
-        total_exec += len(expected_lines)
-        covered_here = expected_lines & hit_lines
-        covered += len(covered_here)
-        missed = sorted(expected_lines - hit_lines)
-        if missed:
-            uncovered_by_file[rel_path] = missed
-
-    pct = round((covered / total_exec) * 100.0, 1) if total_exec > 0 else 100.0
-    return DiffCoverage(
-        covered_lines=covered,
-        total_executable_lines=total_exec,
-        coverage_pct=pct,
-        uncovered_by_file=uncovered_by_file,
-    )
+    return _compute_diff_coverage(targets, hits_raw)

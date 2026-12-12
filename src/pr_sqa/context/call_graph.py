@@ -1,4 +1,4 @@
-"""Deterministic multi-language call-graph builder with incremental disk cache."""
+"""Deterministic multi-language call-graph builder with incremental disk cache and affected-test discovery."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ _DEFAULT_IGNORED_DIRS = {
     ".mypy_cache",
     ".ruff_cache",
     ".pytest_cache",
+    "target",
 }
 
 _JS_FUNC_RE = re.compile(
@@ -31,8 +32,25 @@ _JS_FUNC_RE = re.compile(
     re.MULTILINE,
 )
 _GO_FUNC_RE = re.compile(r"^\s*func\s+(?:\([^)]+\)\s+)?([A-Za-z_]\w*)\s*\(([^)]*)\)", re.MULTILINE)
+_RUST_FUNC_RE = re.compile(
+    r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)",
+    re.MULTILINE,
+)
 _GENERIC_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
-_JS_GO_SKIP_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "func", "function", "typeof"}
+_SKIP_KEYWORDS = {
+    "if",
+    "for",
+    "while",
+    "switch",
+    "match",
+    "catch",
+    "return",
+    "func",
+    "fn",
+    "function",
+    "typeof",
+    "sizeof",
+}
 
 
 class CallGraphIndex:
@@ -43,6 +61,7 @@ class CallGraphIndex:
         self.callers: dict[str, set[str]] = defaultdict(set)
         self.symbol_files: dict[str, str] = {}
         self.symbol_signatures: dict[str, str] = {}
+        self.all_files: set[str] = set()
 
     def index_repository(
         self,
@@ -51,11 +70,11 @@ class CallGraphIndex:
         use_cache: bool = True,
     ) -> None:
         ignored = ignore_dirs or _DEFAULT_IGNORED_DIRS
-        cache_path = repo_root / ".pr-sqa" / "cache" / "callgraph_v1.json"
+        cache_path = repo_root / ".pr-sqa" / "cache" / "callgraph_v2.json"
         old_cache = self._load_cache(cache_path) if use_cache else {}
         new_cache: dict[str, dict] = {}
 
-        supported_exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".go"}
+        supported_exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs"}
         for file_path in sorted(repo_root.rglob("*")):
             if not file_path.is_file() or file_path.suffix not in supported_exts:
                 continue
@@ -63,6 +82,7 @@ class CallGraphIndex:
                 continue
 
             rel_path = file_path.relative_to(repo_root).as_posix()
+            self.all_files.add(rel_path)
             try:
                 stat = file_path.stat()
             except OSError:
@@ -102,12 +122,16 @@ class CallGraphIndex:
                 "signatures": visitor.signatures,
             }
 
-        # Lightweight deterministic extraction for JS/TS and Go
         calls: dict[str, list[str]] = {}
         signatures: dict[str, str] = {}
-        pattern = _GO_FUNC_RE if suffix == ".go" else _JS_FUNC_RE
-        matches = list(pattern.finditer(source))
+        if suffix == ".go":
+            pattern = _GO_FUNC_RE
+        elif suffix == ".rs":
+            pattern = _RUST_FUNC_RE
+        else:
+            pattern = _JS_FUNC_RE
 
+        matches = list(pattern.finditer(source))
         for idx, match in enumerate(matches):
             groups = [g for g in match.groups() if g is not None]
             name = groups[0] if groups else "fn"
@@ -119,14 +143,14 @@ class CallGraphIndex:
             end = matches[idx + 1].start() if idx + 1 < len(matches) else len(source)
             body = source[start:end]
             found_calls = {
-                c for c in _GENERIC_CALL_RE.findall(body) if c not in _JS_GO_SKIP_KEYWORDS and c != name
+                c for c in _GENERIC_CALL_RE.findall(body) if c not in _SKIP_KEYWORDS and c != name
             }
             calls[fq] = sorted(found_calls)
 
         if not calls:
             mod_fq = f"{rel_path}::<module>"
             calls[mod_fq] = sorted(
-                {c for c in _GENERIC_CALL_RE.findall(source) if c not in _JS_GO_SKIP_KEYWORDS}
+                {c for c in _GENERIC_CALL_RE.findall(source) if c not in _SKIP_KEYWORDS}
             )
             signatures[mod_fq] = rel_path
 
@@ -142,7 +166,7 @@ class CallGraphIndex:
             self.symbol_signatures[fq_name] = signature
 
     def analyze_impact(self, changed_files: list[str], max_depth: int = 3) -> CallGraphImpact:
-        """Traverse callers and callees from all symbols defined in changed_files."""
+        """Traverse callers/callees from changed files and identify affected test files."""
         changed_set = set(changed_files)
         seed_symbols = [
             sym for sym, path in self.symbol_files.items() if path in changed_set
@@ -165,12 +189,15 @@ class CallGraphIndex:
                 if sym in self.symbol_signatures:
                     impacted_signatures[sym] = self.symbol_signatures[sym]
 
+        affected_tests = _discover_affected_tests(impacted_files, self.all_files)
+
         return CallGraphImpact(
             seed_symbols=sorted(seed_symbols),
             downstream_callers={k: sorted(v) for k, v in downstream.items()},
             upstream_callees={k: sorted(v) for k, v in upstream.items()},
             impacted_files=sorted(impacted_files),
             impacted_signatures=dict(sorted(impacted_signatures.items())[:40]),
+            affected_test_files=affected_tests,
         )
 
     @staticmethod
@@ -220,6 +247,32 @@ class CallGraphIndex:
             cache_path.write_text(json.dumps(data), encoding="utf-8")
         except OSError:
             pass
+
+
+def _is_test_file(path: str) -> bool:
+    name = Path(path).name
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith("_test.go")
+        or ".test." in name
+        or ".spec." in name
+        or "/tests/" in f"/{path}"
+    )
+
+
+def _discover_affected_tests(impacted_files: set[str], all_files: set[str]) -> list[str]:
+    affected: set[str] = {f for f in impacted_files if _is_test_file(f)}
+    stems = {Path(f).stem.lower() for f in impacted_files if not _is_test_file(f) and len(Path(f).stem) >= 3}
+
+    for candidate in all_files:
+        if not _is_test_file(candidate):
+            continue
+        low = candidate.lower()
+        if any(stem in low for stem in stems):
+            affected.add(candidate)
+
+    return sorted(affected)
 
 
 class _PythonSymbolVisitor(ast.NodeVisitor):

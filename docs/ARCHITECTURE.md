@@ -4,12 +4,12 @@
 
 Most of the pipeline is **pure deterministic code (no AI)**:
 - Git diff parsing (merge-base `...`, fallback `..`, `WORKING` tree diffs, added line numbers, ignore patterns) (`pr_sqa.context.diff_parser`)
-- Cached multi-language call-graph indexing (Python AST + JS/TS + Go) & cycle-safe BFS blast-radius traversal with impacted contract signatures (`pr_sqa.context.call_graph`)
-- Secret/security sink scanning, Python AST hygiene checks, and deterministic PR risk scoring (`pr_sqa.context.static_checks`)
-- Parallel collection of per-file git history, keyword-ranked doc snippets, and telemetry hooks (`pr_sqa.context.collector`)
+- Incremental cached multi-language call-graph indexing (Python AST + JS/TS + Go + Rust), affected-test discovery, & cycle-safe BFS blast-radius traversal (`pr_sqa.context.call_graph`)
+- AST & hunk secret/security-sink scanning, complexity/unused-import hygiene checks, and deterministic PR risk scoring (`pr_sqa.context.static_checks`)
+- Parallel collection of per-file git history, historical co-change coupling, keyword-ranked doc snippets, and telemetry hooks (`pr_sqa.context.collector`)
 - Ephemeral vs. permanent test persistence decision & Python syntax validation (`pr_sqa.pipeline.test_synth`)
-- Isolated Docker execution (`--network=none`, CPU/RAM/timeout bounds), stdlib `trace` diff-line execution coverage (`pr_sqa.pipeline.coverage_tracker`), and benchmark baseline comparison (`pr_sqa.pipeline.runner`)
-- Non-blocking verdict enforcement, SARIF 2.1.0 export, optional inline diff review annotations, and idempotent GitHub PR comment upserts (`pr_sqa.pipeline.reporter`)
+- Affected-tests-first fast-path, parallel/fail-fast execution, auto-built Docker isolation (`--network=none`, CPU/RAM/timeout bounds), stdlib `trace` diff-line coverage (`pr_sqa.pipeline.coverage_tracker`), and benchmark baseline comparison (`pr_sqa.pipeline.runner`)
+- Non-blocking verdict enforcement, SARIF 2.1.0 export, optional inline diff review annotations, idempotent GitHub PR comment upserts (`pr_sqa.pipeline.reporter`), and interactive `@pr-sqa` PR replies (`pr_sqa.pipeline.responder`)
 
 **AI is isolated behind `pr_sqa.llm.provider.LLMProvider`** and runs **in parallel** for exactly two tasks:
 1. Token-budgeted diff + blast-radius + static-context analysis (`analyzer.py`).

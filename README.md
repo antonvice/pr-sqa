@@ -11,9 +11,9 @@ A pragmatic, **deterministic-first CI/CD PR verification system** ("PR SQA") tha
 | **Execution Verification** | Reads diff text only | Runs full unit + integration + synthesized tests & benchmarks in isolated containers (`--network=none`) |
 | **Diff Line Coverage** | None | Measures exact % of executable added Python lines hit by tests (zero external deps via stdlib `trace`) |
 | **Static Security & Secrets** | Delegated to LLM (hallucination-prone) | Deterministic regex + AST scanner runs in milliseconds before AI is even called |
-| **Blast Radius Context** | File-local snippets | Incremental cached call graph (Python, JS/TS, Go) + impacted signatures + per-file git history + ranked docs |
-| **Self-Healing Test Synth** | N/A | Generates ephemeral or permanent tests/benchmarks and performs 1-shot repair on import/setup mistakes |
-| **Latency & Token Budget** | Sequential prompts, noisy lockfiles | Ignores lockfiles/minified files, caches call graph on disk, runs AI review & test synthesis in parallel |
+| **Blast Radius Context** | File-local snippets | Incremental cached call graph (Python, JS/TS, Go, Rust) + impacted signatures + git co-change coupling + ranked docs |
+| **Interactive Lead Loop** | Static comments only | `@pr-sqa rerun`, `@pr-sqa add-test ...`, and `@pr-sqa <question>` replies directly on PRs |
+| **CI & Execution Speed** | Sequential prompts, noisy lockfiles | Affected-tests-first fast-path, parallel AI review & test synth, optional `fail_fast` / `parallel_suites`, GitHub + GitLab CI |
 | **Noise Control** | Blocks or spams nitpicks | Working PRs **PASS**; conciseness/optimization notes stay advisory; single report updates in place; SARIF 2.1.0 export |
 
 ## Project Layout
@@ -28,13 +28,13 @@ pr-sqa/
 ├── pr-sqa.toml                    # Configuration (LLM, context, runner, policy)
 ├── pyproject.toml                 # Package & CLI (`pr-sqa`)
 ├── src/pr_sqa/
-│   ├── cli.py                     # CLI: `pr-sqa init`, `pr-sqa run`, `pr-sqa doctor`
+│   ├── cli.py                     # CLI: `pr-sqa init`, `pr-sqa run`, `pr-sqa reply`, `pr-sqa doctor`
 │   ├── config.py                  # TOML + env config loader
 │   ├── models.py                  # Typed stage contracts
-│   ├── templates.py               # Embedded starter templates for `pr-sqa init`
-│   ├── context/                   # Diff parser, cached call graph, static/risk engine, parallel collector
+│   ├── templates.py               # Embedded GitHub/GitLab CI, TOML & pre-push hook templates
+│   ├── context/                   # Diff parser, cached call graph, static/risk engine, co-change collector
 │   ├── llm/                       # Model-agnostic LLM adapter (mock/OpenAI/Ollama/Anthropic)
-│   └── pipeline/                  # Analyzer, test synth/repair, runner, diff coverage, reporter/SARIF
+│   └── pipeline/                  # Analyzer, test synth/repair, runner, diff coverage, reply handler, reporter/SARIF
 └── tests/                         # Unit & end-to-end tests
 ```
 
@@ -45,8 +45,9 @@ pr-sqa/
 pip install -e .
 pr-sqa doctor
 
-# Bootstrap PR SQA into any target repository
+# Bootstrap PR SQA into any target repository (GitHub Actions, GitLab CI, or pre-push hook)
 pr-sqa init --repo /path/to/target-repo
+pr-sqa init --repo /path/to/target-repo --ci gitlab --with-hook
 
 # Run locally against uncommitted work (ephemeral tests) or a branch diff
 pr-sqa run --base HEAD --head WORKING --ephemeral

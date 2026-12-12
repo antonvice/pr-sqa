@@ -53,6 +53,7 @@ def run_pipeline(
         diff=ctx.diff,
         llm=llm,
         repair_broken=cfg.tests.repair_broken_synthesized,
+        affected_test_files=ctx.call_graph.affected_test_files,
     )
     report = build_report(
         ctx=ctx,

@@ -1,8 +1,9 @@
-"""Parallelized deterministic context collector (call graph, file history, docs, telemetry, static checks)."""
+"""Parallelized deterministic context collector (call graph, co-change coupling, docs, telemetry, static)."""
 
 from __future__ import annotations
 
 import subprocess
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -11,6 +12,18 @@ from pr_sqa.context.call_graph import CallGraphIndex
 from pr_sqa.context.diff_parser import collect_git_diff
 from pr_sqa.context.static_checks import assess_pr_risk, run_static_checks
 from pr_sqa.models import CallGraphImpact, ContextBundle, FileDiff
+
+_DEPENDENCY_FILES = {
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "package.json",
+    "go.mod",
+    "cargo.toml",
+    "dockerfile",
+}
 
 
 def collect_context(
@@ -42,10 +55,18 @@ def collect_context(
             return []
         return run_static_checks(repo_root, diff)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    dependency_changes = [
+        f.path
+        for f in diff.files
+        if Path(f.path).name.lower() in _DEPENDENCY_FILES
+        or Path(f.path).name.lower().startswith("dockerfile")
+    ]
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
         cg_future = pool.submit(_get_call_graph)
         commits_future = pool.submit(_read_recent_commits, repo_root, cfg.git_history_commits)
         file_hist_future = pool.submit(_read_file_histories, repo_root, diff.files)
+        co_change_future = pool.submit(_read_co_change_coupling, repo_root, diff.files)
         docs_future = pool.submit(_read_ranked_doc_snippets, repo_root, cfg.docs_paths, diff.files)
         telemetry_future = pool.submit(_run_telemetry_hooks, repo_root, cfg.telemetry_hooks)
         static_future = pool.submit(_get_static)
@@ -53,17 +74,20 @@ def collect_context(
         call_graph = cg_future.result()
         recent_commits = commits_future.result()
         file_history = file_hist_future.result()
+        co_changed_files = co_change_future.result()
         doc_snippets = docs_future.result()
         telemetry_summary = telemetry_future.result()
         static_findings = static_future.result()
 
-    risk = assess_pr_risk(diff, call_graph, static_findings)
+    risk = assess_pr_risk(diff, call_graph, static_findings, dependency_changes=dependency_changes)
 
     return ContextBundle(
         diff=diff,
         call_graph=call_graph,
         recent_commits=recent_commits,
         file_history=file_history,
+        co_changed_files=co_changed_files,
+        dependency_changes=dependency_changes,
         doc_snippets=doc_snippets,
         telemetry_summary=telemetry_summary,
         static_findings=static_findings,
@@ -103,6 +127,85 @@ def _read_file_histories(
         if proc.returncode == 0 and proc.stdout.strip():
             histories[fdiff.path] = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     return histories
+
+
+def _read_co_change_coupling(
+    repo_root: Path,
+    files: list[FileDiff],
+    history_commits: int = 25,
+) -> dict[str, float]:
+    """Find files that historically change alongside the modified files (missed companion edits)."""
+    changed_paths = [f.path for f in files[:10]]
+    if not changed_paths:
+        return {}
+    changed_set = set(changed_paths)
+
+    sha_proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "log",
+            f"-n{history_commits}",
+            "--pretty=format:%H",
+            "--",
+            *changed_paths,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    shas = [line.strip() for line in sha_proc.stdout.splitlines() if line.strip()]
+    if sha_proc.returncode != 0 or len(shas) < 2:
+        return {}
+
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "log",
+            "--no-walk",
+            "--name-only",
+            "--pretty=format:__PR_SQA_COMMIT__",
+            *shas,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+
+    commits: list[set[str]] = []
+    current: set[str] = set()
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if stripped == "__PR_SQA_COMMIT__":
+            if current:
+                commits.append(current)
+                current = set()
+        elif stripped:
+            current.add(stripped)
+    if current:
+        commits.append(current)
+
+    if len(commits) < 2:
+        return {}
+
+    co_counts: Counter[str] = Counter()
+    for commit_files in commits:
+        for path in commit_files:
+            if path not in changed_set:
+                co_counts[path] += 1
+
+    total = len(commits)
+    coupled: dict[str, float] = {}
+    for path, count in co_counts.most_common(10):
+        ratio = round(count / total, 2)
+        if count >= 2 and ratio >= 0.4:
+            coupled[path] = ratio
+    return coupled
 
 
 def _read_ranked_doc_snippets(
