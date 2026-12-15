@@ -1,0 +1,64 @@
+name: "pr-sqa (OpenCodeRabbit)"
+description: "Deterministic-first PR verification, call-graph analysis, AI diff-to-test synthesis, and isolated test runner."
+
+inputs:
+  base_ref:
+    description: "Base git SHA or ref"
+    required: false
+    default: "${{ github.event.pull_request.base.sha }}"
+  head_ref:
+    description: "Head git SHA or ref"
+    required: false
+    default: "${{ github.event.pull_request.head.sha }}"
+  provider:
+    description: "LLM provider (mock, openai_compat, ollama, anthropic)"
+    required: false
+    default: "mock"
+  model:
+    description: "LLM model name"
+    required: false
+    default: "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
+  base_url:
+    description: "OpenAI-compatible / Ollama / Anthropic base URL"
+    required: false
+    default: "http://localhost:11434/v1"
+  api_key:
+    description: "Optional LLM API key"
+    required: false
+    default: ""
+  runner_mode:
+    description: "Test runner mode (local or docker)"
+    required: false
+    default: "local"
+  post_comment:
+    description: "Post/upsert summary report to PR"
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install pr-sqa
+      shell: bash
+      run: pip install --no-cache-dir "${{ github.action_path }}"
+
+    - name: Run PR SQA
+      shell: bash
+      env:
+        PR_SQA_LLM_PROVIDER: ${{ inputs.provider }}
+        PR_SQA_LLM_MODEL: ${{ inputs.model }}
+        PR_SQA_LLM_BASE_URL: ${{ inputs.base_url }}
+        PR_SQA_LLM_API_KEY: ${{ inputs.api_key }}
+        PR_SQA_RUNNER_MODE: ${{ inputs.runner_mode }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        FLAG=""
+        if [ "${{ inputs.post_comment }}" = "true" ]; then
+          FLAG="--post-comment"
+        fi
+        pr-sqa run --base "${{ inputs.base_ref }}" --head "${{ inputs.head_ref }}" $FLAG

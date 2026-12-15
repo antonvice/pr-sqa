@@ -1,4 +1,4 @@
-"""End-to-end 5-stage PR SQA orchestrator with parallel AI tools, verification, and telemetry."""
+"""End-to-end 5-stage PR SQA orchestrator with parallel AI tools, caching, and telemetry."""
 
 from __future__ import annotations
 
@@ -12,16 +12,69 @@ from pr_sqa.config import PRSqaConfig, load_config
 from pr_sqa.context.collector import collect_context
 from pr_sqa.llm.provider import build_llm_provider
 from pr_sqa.llm.tools import RepoToolchain
-from pr_sqa.models import PRReport, PipelineTelemetry
+from pr_sqa.models import ContextBundle, PRReport, PipelineTelemetry
 from pr_sqa.pipeline.analyzer import analyze_pr
 from pr_sqa.pipeline.reporter import (
     build_report,
+    publish_github_check_run,
     publish_github_comment,
     publish_github_inline_comments,
+    publish_gitlab_comment,
     write_github_step_summary,
 )
 from pr_sqa.pipeline.runner import run_verification
 from pr_sqa.pipeline.test_synth import plan_and_synthesize_tests
+
+
+def _run_ai_stage(
+    repo_root: Path,
+    ctx: ContextBundle,
+    llm,
+    cfg: PRSqaConfig,
+    toolchain: RepoToolchain | None,
+) -> tuple:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        analysis_future = pool.submit(
+            analyze_pr,
+            ctx,
+            llm=llm,
+            review_cfg=cfg.review,
+            token_budget_chars=cfg.context.token_budget_chars,
+            toolchain=toolchain,
+            max_tool_steps=cfg.llm.max_tool_steps,
+            compact_prompts=cfg.llm.compact_prompts,
+        )
+        synth_future = pool.submit(
+            plan_and_synthesize_tests,
+            repo_root,
+            ctx=ctx,
+            llm=llm,
+            cfg=cfg.tests,
+            toolchain=toolchain,
+            max_tool_steps=cfg.llm.max_tool_steps,
+            compact_prompts=cfg.llm.compact_prompts,
+        )
+        return analysis_future.result(), synth_future.result()
+
+
+def _publish_outputs(
+    repo_root: Path,
+    report: PRReport,
+    ctx: ContextBundle,
+    cfg: PRSqaConfig,
+    head_ref: str,
+    post_comment: bool,
+) -> None:
+    _persist_last_report(repo_root, report)
+    write_github_step_summary(report.markdown)
+    if not post_comment:
+        return
+    publish_github_comment(report.markdown)
+    publish_gitlab_comment(report.markdown)
+    if cfg.review.post_inline_comments:
+        publish_github_inline_comments(report, ctx.diff)
+    if cfg.review.post_check_run:
+        publish_github_check_run(report, head_sha=head_ref)
 
 
 def run_pipeline(
@@ -33,37 +86,15 @@ def run_pipeline(
 ) -> PRReport:
     """Execute deterministic context -> parallel AI review & test planning -> verification -> report."""
     cfg = config or load_config(repo_root)
-    llm = build_llm_provider(cfg.llm)
+    llm = build_llm_provider(cfg.llm, repo_root=repo_root)
 
     t0 = time.monotonic()
     ctx = collect_context(repo_root, base_ref=base_ref, head_ref=head_ref, cfg=cfg.context)
     context_ms = int((time.monotonic() - t0) * 1000)
 
     toolchain = RepoToolchain(repo_root) if cfg.llm.max_tool_steps > 0 else None
-
     t1 = time.monotonic()
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        analysis_future = pool.submit(
-            analyze_pr,
-            ctx,
-            llm=llm,
-            review_cfg=cfg.review,
-            token_budget_chars=cfg.context.token_budget_chars,
-            toolchain=toolchain,
-            max_tool_steps=cfg.llm.max_tool_steps,
-        )
-        synth_future = pool.submit(
-            plan_and_synthesize_tests,
-            repo_root,
-            ctx=ctx,
-            llm=llm,
-            cfg=cfg.tests,
-            toolchain=toolchain,
-            max_tool_steps=cfg.llm.max_tool_steps,
-        )
-
-        analysis = analysis_future.result()
-        synth_outcome = synth_future.result()
+    analysis, synth_outcome = _run_ai_stage(repo_root, ctx, llm, cfg, toolchain)
     ai_ms = int((time.monotonic() - t1) * 1000)
 
     t2 = time.monotonic()
@@ -87,6 +118,7 @@ def run_pipeline(
         completion_tokens=llm.stats.completion_tokens,
         model_used=llm.stats.model_used,
         fallback_used=llm.stats.fallback_used,
+        cache_hits=llm.stats.cache_hits,
     )
 
     report = build_report(
@@ -99,14 +131,7 @@ def run_pipeline(
         suggested_tests=synth_outcome.suggested_tests,
         proposed_test_edits=synth_outcome.proposed_edits,
     )
-
-    _persist_last_report(repo_root, report)
-    write_github_step_summary(report.markdown)
-    if post_comment:
-        publish_github_comment(report.markdown)
-        if cfg.review.post_inline_comments:
-            publish_github_inline_comments(report, ctx.diff)
-
+    _publish_outputs(repo_root, report, ctx, cfg, head_ref, post_comment)
     return report
 
 

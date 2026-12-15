@@ -7,6 +7,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pr_sqa.models import PathRule
+
 DEFAULT_IGNORE_PATHS = [
     "*.lock",
     "package-lock.json",
@@ -30,6 +32,9 @@ class LLMConfig:
     timeout_seconds: int = 180
     max_retries: int = 1
     max_tool_steps: int = 3
+    enable_cache: bool = True
+    cache_path: str = ".pr-sqa/cache/llm_v1.json"
+    compact_prompts: bool = False
     fallback_provider: str = ""
     fallback_model: str = ""
     fallback_base_url: str = ""
@@ -46,6 +51,8 @@ class ContextConfig:
     telemetry_hooks: list[str] = field(default_factory=list)
     ignore_paths: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATHS))
     enable_static_checks: bool = True
+    enable_dependency_audit: bool = True
+    learnings_path: str = "pr-sqa-learnings.md"
     token_budget_chars: int = 24000
 
 
@@ -69,6 +76,8 @@ class RunnerConfig:
     dockerfile: str = "docker/Dockerfile.runner"
     docker_network: str = "none"
     auto_build_docker: bool = True
+    docker_compose_file: str = ""
+    docker_compose_service: str = ""
     unit_test_cmd: str = "python3 -m unittest discover -s tests"
     integration_test_cmd: str = "python3 -m unittest discover -s tests"
     cpu_limit: str = "2.0"
@@ -88,8 +97,12 @@ class ReviewConfig:
     block_on_security_critical: bool = True
     block_on_style_or_optimization: bool = False
     post_inline_comments: bool = False
+    post_check_run: bool = False
+    mermaid_diagram: bool = True
+    walkthrough_table: bool = True
     ignore_rules: list[str] = field(default_factory=list)
     custom_instructions: str = ""
+    path_rules: list[PathRule] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -102,8 +115,10 @@ class PRSqaConfig:
 
 
 def _load_llm_config(llm_raw: dict) -> LLMConfig:
+    provider = os.getenv("PR_SQA_LLM_PROVIDER") or llm_raw.get("provider", "mock")
+    compact_default = str(provider).lower() in {"ollama", "lmstudio"}
     return LLMConfig(
-        provider=os.getenv("PR_SQA_LLM_PROVIDER") or llm_raw.get("provider", "mock"),
+        provider=provider,
         model=os.getenv("PR_SQA_LLM_MODEL") or llm_raw.get("model", "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"),
         base_url=os.getenv("PR_SQA_LLM_BASE_URL") or llm_raw.get("base_url", "http://localhost:11434/v1"),
         api_key=os.getenv("PR_SQA_LLM_API_KEY") or llm_raw.get("api_key", ""),
@@ -111,6 +126,9 @@ def _load_llm_config(llm_raw: dict) -> LLMConfig:
         timeout_seconds=int(llm_raw.get("timeout_seconds", 180)),
         max_retries=int(llm_raw.get("max_retries", 1)),
         max_tool_steps=int(llm_raw.get("max_tool_steps", 3)),
+        enable_cache=bool(llm_raw.get("enable_cache", True)),
+        cache_path=str(llm_raw.get("cache_path", ".pr-sqa/cache/llm_v1.json")),
+        compact_prompts=bool(llm_raw.get("compact_prompts", compact_default)),
         fallback_provider=os.getenv("PR_SQA_LLM_FALLBACK_PROVIDER") or llm_raw.get("fallback_provider", ""),
         fallback_model=os.getenv("PR_SQA_LLM_FALLBACK_MODEL") or llm_raw.get("fallback_model", ""),
         fallback_base_url=os.getenv("PR_SQA_LLM_FALLBACK_BASE_URL") or llm_raw.get("fallback_base_url", ""),
@@ -125,6 +143,8 @@ def _load_runner_config(runner_raw: dict) -> RunnerConfig:
         dockerfile=str(runner_raw.get("dockerfile", "docker/Dockerfile.runner")),
         docker_network=os.getenv("PR_SQA_RUNNER_NETWORK") or str(runner_raw.get("docker_network", "none")),
         auto_build_docker=bool(runner_raw.get("auto_build_docker", True)),
+        docker_compose_file=str(runner_raw.get("docker_compose_file", "")),
+        docker_compose_service=str(runner_raw.get("docker_compose_service", "")),
         unit_test_cmd=str(runner_raw.get("unit_test_cmd", "python3 -m unittest discover -s tests")),
         integration_test_cmd=str(
             runner_raw.get("integration_test_cmd", "python3 -m unittest discover -s tests")
@@ -200,6 +220,8 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         telemetry_hooks=list(ctx_raw.get("telemetry_hooks", [])),
         ignore_paths=list(ctx_raw.get("ignore_paths", DEFAULT_IGNORE_PATHS)),
         enable_static_checks=bool(ctx_raw.get("enable_static_checks", True)),
+        enable_dependency_audit=bool(ctx_raw.get("enable_dependency_audit", True)),
+        learnings_path=str(ctx_raw.get("learnings_path", "pr-sqa-learnings.md")),
         token_budget_chars=int(ctx_raw.get("token_budget_chars", 24000)),
     )
 
@@ -215,13 +237,27 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         permanent_dir=str(tests_raw.get("permanent_dir", "tests/generated")),
     )
 
+    raw_rules = review_raw.get("path_rules", [])
+    path_rules = [
+        PathRule(
+            pattern=str(r.get("pattern", "*")),
+            instructions=str(r.get("instructions", "")),
+            strictness=str(r.get("strictness", "default")),  # type: ignore[arg-type]
+        )
+        for r in raw_rules
+        if isinstance(r, dict) and r.get("pattern")
+    ]
     review = ReviewConfig(
         block_on_test_failure=bool(review_raw.get("block_on_test_failure", True)),
         block_on_security_critical=bool(review_raw.get("block_on_security_critical", True)),
         block_on_style_or_optimization=bool(review_raw.get("block_on_style_or_optimization", False)),
         post_inline_comments=bool(review_raw.get("post_inline_comments", False)),
+        post_check_run=bool(review_raw.get("post_check_run", False)),
+        mermaid_diagram=bool(review_raw.get("mermaid_diagram", True)),
+        walkthrough_table=bool(review_raw.get("walkthrough_table", True)),
         ignore_rules=list(review_raw.get("ignore_rules", [])),
         custom_instructions=str(review_raw.get("custom_instructions", "")),
+        path_rules=path_rules,
     )
 
     return PRSqaConfig(

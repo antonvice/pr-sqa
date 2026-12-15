@@ -1,9 +1,10 @@
-"""Stage 4: Pragmatic PR comment formatter, SARIF 2.1.0 exporter, and idempotent GitHub publisher."""
+"""Stage 4: Pragmatic PR report, Mermaid call-graph, SARIF 2.1.0, GitHub Checks/Reviews, and GitLab MR publisher."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -26,6 +27,7 @@ from pr_sqa.models import (
 )
 
 REPORT_MARKER = "<!-- pr-sqa-report -->"
+_MERMAID_ID_RE = re.compile(r"[^A-Za-z0-9_]")
 
 
 def build_sarif(analysis: AnalysisResult) -> dict:
@@ -40,9 +42,7 @@ def build_sarif(analysis: AnalysisResult) -> dict:
                 "id": rule_id,
                 "name": f.summary or rule_id,
                 "shortDescription": {"text": f.summary or rule_id},
-                "defaultConfiguration": {
-                    "level": "error" if f.severity == "blocking" else "note"
-                },
+                "defaultConfiguration": {"level": "error" if f.severity == "blocking" else "note"},
             }
 
         loc: dict = {"physicalLocation": {"artifactLocation": {"uri": f.file_path}}}
@@ -69,6 +69,95 @@ def build_sarif(analysis: AnalysisResult) -> dict:
             }
         ],
     }
+
+
+def _mermaid_node_id(label: str) -> str:
+    return "n_" + _MERMAID_ID_RE.sub("_", label)[:48]
+
+
+def build_mermaid_call_graph(ctx: ContextBundle, max_edges: int = 16) -> str:
+    """Deterministically build a Mermaid flowchart of changed files and impacted callers/tests."""
+    edges: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    changed_files = [f.path for f in ctx.diff.files[:8]]
+
+    for seed_sym, callers in ctx.call_graph.downstream_callers.items():
+        seed_file = seed_sym.split("::")[0]
+        for caller_sym in callers[:4]:
+            caller_file = caller_sym.split("::")[0]
+            if caller_file == seed_file or (caller_file, seed_file) in seen:
+                continue
+            seen.add((caller_file, seed_file))
+            edges.append(
+                f'  {_mermaid_node_id(caller_file)}["{caller_file}"] --> {_mermaid_node_id(seed_file)}["{seed_file}"]'
+            )
+            if len(edges) >= max_edges:
+                break
+        if len(edges) >= max_edges:
+            break
+
+    for test_file in ctx.call_graph.affected_test_files[:4]:
+        for src in changed_files[:2]:
+            if test_file != src and (test_file, src) not in seen and len(edges) < max_edges:
+                seen.add((test_file, src))
+                edges.append(
+                    f'  {_mermaid_node_id(test_file)}["{test_file} (test)"] -.-> {_mermaid_node_id(src)}["{src}"]'
+                )
+
+    if not edges:
+        return ""
+    return "\n".join(["```mermaid", "flowchart LR", *edges, "```"])
+
+
+def _render_walkthrough_table(ctx: ContextBundle) -> list[str]:
+    if not ctx.diff.files:
+        return []
+    lines = [
+        "",
+        "### Walkthrough",
+        "| File | Status | Lines | Touched Symbols |",
+        "| --- | --- | --- | --- |",
+    ]
+    for f in ctx.diff.files[:20]:
+        syms = ", ".join(f"`{s}`" for s in f.changed_symbols[:3]) or "-"
+        lines.append(f"| `{f.path}` | `{f.status}` | `+{f.added_lines}/-{f.removed_lines}` | {syms} |")
+    return lines
+
+
+def _render_header_lines(
+    ctx: ContextBundle,
+    analysis: AnalysisResult,
+    verification: VerificationResult,
+    verdict: str,
+) -> list[str]:
+    added_total = sum(f.added_lines for f in ctx.diff.files)
+    removed_total = sum(f.removed_lines for f in ctx.diff.files)
+    risk_str = f"{ctx.risk.level} ({ctx.risk.score}/100)" if ctx.risk else "LOW"
+
+    lines = [
+        REPORT_MARKER,
+        f"## pr-sqa (OpenCodeRabbit) — **{verdict}**",
+        "",
+        f"**Summary:** {analysis.summary}",
+        f"**Intent:** `{analysis.pr_intent}` | **Risk profile:** `{risk_str}` | **Diff:** {len(ctx.diff.files)} file(s) (`+{added_total}` / `-{removed_total}` lines) | **Blast radius:** {len(ctx.call_graph.impacted_files)} impacted file(s)",
+    ]
+    if analysis.call_graph_impact_summary:
+        lines.append(f"**Call-graph assessment:** {analysis.call_graph_impact_summary}")
+    if analysis.rubric_scores:
+        lines.append("**Review rubric:** " + " | ".join(f"`{k}`: {v}" for k, v in analysis.rubric_scores.items()))
+    if verification.coverage is not None:
+        cov = verification.coverage
+        lines.append(
+            f"**Diff line coverage:** `{cov.covered_lines}/{cov.total_executable_lines}` executable added lines (`{cov.coverage_pct}%`)"
+        )
+    if ctx.risk and ctx.risk.reasons:
+        lines.append(f"**Risk signals:** {'; '.join(ctx.risk.reasons)}")
+    if ctx.co_changed_files:
+        companions = ", ".join(
+            f"`{path}` ({int(ratio * 100)}%)" for path, ratio in list(ctx.co_changed_files.items())[:5]
+        )
+        lines.append(f"**Historical companion files (untouched in PR):** {companions}")
+    return lines
 
 
 def _render_suites_and_benchmarks(verification: VerificationResult) -> list[str]:
@@ -170,42 +259,6 @@ def _render_findings_sections(
     return lines
 
 
-def _render_header_lines(
-    ctx: ContextBundle,
-    analysis: AnalysisResult,
-    verification: VerificationResult,
-    verdict: str,
-) -> list[str]:
-    added_total = sum(f.added_lines for f in ctx.diff.files)
-    removed_total = sum(f.removed_lines for f in ctx.diff.files)
-    risk_str = f"{ctx.risk.level} ({ctx.risk.score}/100)" if ctx.risk else "LOW"
-
-    lines = [
-        REPORT_MARKER,
-        f"## PR SQA Report — **{verdict}**",
-        "",
-        f"**Summary:** {analysis.summary}",
-        f"**Intent:** `{analysis.pr_intent}` | **Risk profile:** `{risk_str}` | **Diff:** {len(ctx.diff.files)} file(s) (`+{added_total}` / `-{removed_total}` lines) | **Blast radius:** {len(ctx.call_graph.impacted_files)} impacted file(s)",
-    ]
-    if analysis.call_graph_impact_summary:
-        lines.append(f"**Call-graph assessment:** {analysis.call_graph_impact_summary}")
-    if analysis.rubric_scores:
-        lines.append("**Review rubric:** " + " | ".join(f"`{k}`: {v}" for k, v in analysis.rubric_scores.items()))
-    if verification.coverage is not None:
-        cov = verification.coverage
-        lines.append(
-            f"**Diff line coverage:** `{cov.covered_lines}/{cov.total_executable_lines}` executable added lines (`{cov.coverage_pct}%`)"
-        )
-    if ctx.risk and ctx.risk.reasons:
-        lines.append(f"**Risk signals:** {'; '.join(ctx.risk.reasons)}")
-    if ctx.co_changed_files:
-        companions = ", ".join(
-            f"`{path}` ({int(ratio * 100)}%)" for path, ratio in list(ctx.co_changed_files.items())[:5]
-        )
-        lines.append(f"**Historical companion files (untouched in PR):** {companions}")
-    return lines
-
-
 def build_report(
     ctx: ContextBundle,
     analysis: AnalysisResult,
@@ -225,6 +278,13 @@ def build_report(
     )
 
     lines = _render_header_lines(ctx, analysis, verification, verdict)
+    if review_cfg.walkthrough_table:
+        lines.extend(_render_walkthrough_table(ctx))
+    if review_cfg.mermaid_diagram:
+        diagram = build_mermaid_call_graph(ctx)
+        if diagram:
+            lines.extend(["", "<details><summary>Call-Graph Impact Diagram</summary>", "", diagram, "</details>"])
+
     lines.extend(_render_suites_and_benchmarks(verification))
     lines.extend(
         _render_findings_sections(
@@ -237,11 +297,16 @@ def build_report(
     )
     if telemetry is not None:
         tok_total = telemetry.prompt_tokens + telemetry.completion_tokens
-        fb_note = " (fallback active)" if telemetry.fallback_used else ""
+        extras = []
+        if telemetry.fallback_used:
+            extras.append("fallback active")
+        if telemetry.cache_hits:
+            extras.append(f"{telemetry.cache_hits} cache hit(s)")
+        extra_str = f" ({', '.join(extras)})" if extras else ""
         lines.extend(
             [
                 "",
-                f"<sub>Pipeline telemetry — context: {telemetry.context_ms}ms | AI: {telemetry.ai_ms}ms ({telemetry.llm_calls} call(s), ~{tok_total} tokens, `{telemetry.model_used}`{fb_note}) | verification: {telemetry.verification_ms}ms</sub>",
+                f"<sub>Pipeline telemetry — context: {telemetry.context_ms}ms | AI: {telemetry.ai_ms}ms ({telemetry.llm_calls} call(s), ~{tok_total} tokens, `{telemetry.model_used}`{extra_str}) | verification: {telemetry.verification_ms}ms</sub>",
             ]
         )
 
@@ -332,12 +397,13 @@ def publish_github_comment(markdown: str, upsert: bool = True) -> bool:
             return 200 <= resp.status < 300
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
+        exc.close()
         print(f"Warning: failed to publish GitHub PR comment ({exc.code}): {detail}", file=sys.stderr)
         return False
 
 
 def publish_github_inline_comments(report: PRReport, diff: DiffBundle) -> bool:
-    """Post inline review comments only for findings anchored to added diff lines."""
+    """Post inline review comments (including GitHub suggestion blocks) anchored to added diff lines."""
     token = os.getenv("GITHUB_TOKEN", "")
     repo = os.getenv("GITHUB_REPOSITORY", "")
     pr_number = os.getenv("PR_NUMBER", "")
@@ -352,6 +418,8 @@ def publish_github_inline_comments(report: PRReport, diff: DiffBundle) -> bool:
         body = f"**[{finding.category}] {finding.summary}**\n\n{finding.explanation}"
         if finding.suggestion:
             body += f"\n\n*Suggestion:* {finding.suggestion}"
+        if finding.code_suggestion:
+            body += f"\n\n```suggestion\n{finding.code_suggestion.rstrip()}\n```"
         inline_comments.append({"path": finding.file_path, "line": finding.line, "side": "RIGHT", "body": body})
 
     if not inline_comments:
@@ -360,7 +428,7 @@ def publish_github_inline_comments(report: PRReport, diff: DiffBundle) -> bool:
     url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews"
     payload = {
         "event": "COMMENT",
-        "body": "PR SQA inline annotations (non-blocking unless noted in summary).",
+        "body": "pr-sqa (OpenCodeRabbit) inline annotations.",
         "comments": inline_comments[:20],
     }
     req = urllib.request.Request(
@@ -379,7 +447,95 @@ def publish_github_inline_comments(report: PRReport, diff: DiffBundle) -> bool:
             return 200 <= resp.status < 300
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
+        exc.close()
         print(f"Warning: failed to post inline review comments ({exc.code}): {detail}", file=sys.stderr)
+        return False
+
+
+def publish_github_check_run(report: PRReport, head_sha: str) -> bool:
+    """Create a GitHub Check Run with diff annotations when running in GitHub Actions."""
+    token = os.getenv("GITHUB_TOKEN", "")
+    repo = os.getenv("GITHUB_REPOSITORY", "")
+    if not (token and repo and head_sha and head_sha not in {"HEAD", "WORKING"}):
+        return False
+
+    annotations = [
+        {
+            "path": f.file_path,
+            "start_line": f.line or 1,
+            "end_line": f.line or 1,
+            "annotation_level": "failure" if f.severity == "blocking" else "notice",
+            "title": f.summary[:120],
+            "message": f.explanation[:1000],
+        }
+        for f in report.analysis.findings[:50]
+        if f.file_path and not f.file_path.startswith("(")
+    ]
+
+    payload = {
+        "name": "pr-sqa (OpenCodeRabbit)",
+        "head_sha": head_sha,
+        "status": "completed",
+        "conclusion": "success" if report.verdict == "PASS" else "action_required",
+        "output": {
+            "title": f"PR SQA — {report.verdict}",
+            "summary": report.markdown[:65000],
+            "annotations": annotations,
+        },
+    }
+    url = f"https://api.github.com/repos/{repo}/check-runs"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        exc.close()
+        print(f"Warning: failed to publish GitHub check run ({exc.code}): {detail}", file=sys.stderr)
+        return False
+
+
+def publish_gitlab_comment(markdown: str, upsert: bool = True) -> bool:
+    """Post or upsert the PR SQA report note on a GitLab Merge Request."""
+    token = os.getenv("GITLAB_TOKEN") or os.getenv("CI_JOB_TOKEN", "")
+    api_base = os.getenv("CI_API_V4_URL", "https://gitlab.com/api/v4").rstrip("/")
+    project_id = os.getenv("CI_PROJECT_ID", "")
+    mr_iid = os.getenv("CI_MERGE_REQUEST_IID", "")
+    if not (token and project_id and mr_iid):
+        return False
+
+    headers = {
+        "PRIVATE-TOKEN": token,
+        "Content-Type": "application/json",
+    }
+    notes_url = f"{api_base}/projects/{project_id}/merge_requests/{mr_iid}/notes"
+    existing_id = _find_existing_comment_id(f"{notes_url}?per_page=100", headers) if upsert else None
+    target_url = f"{notes_url}/{existing_id}" if existing_id is not None else notes_url
+    method = "PUT" if existing_id is not None else "POST"
+
+    req = urllib.request.Request(
+        target_url,
+        data=json.dumps({"body": markdown}).encode("utf-8"),
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        exc.close()
+        print(f"Warning: failed to publish GitLab MR comment ({exc.code}): {detail}", file=sys.stderr)
         return False
 
 

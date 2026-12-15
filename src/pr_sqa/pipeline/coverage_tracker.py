@@ -1,10 +1,11 @@
-"""Zero-dependency PR diff-line execution coverage using Python stdlib `trace` (local & Docker)."""
+"""Zero-dependency PR diff-line execution coverage (Python stdlib trace, Go coverprofile, JS/TS LCOV)."""
 
 from __future__ import annotations
 
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -53,6 +54,8 @@ out.parent.mkdir(parents=True, exist_ok=True)
 out.write_text(json.dumps({k: sorted(v) for k, v in hits.items()}), encoding="utf-8")
 """
 
+_GO_COVER_RE = re.compile(r"^(.+?):(\d+)\.\d+,(\d+)\.\d+\s+\d+\s+(\d+)$")
+
 
 def _executable_added_lines(repo_root: Path, diff: DiffBundle) -> dict[str, set[int]]:
     """Return executable Python statement lines inside function/method bodies touched by the diff."""
@@ -85,7 +88,6 @@ def _executable_added_lines(repo_root: Path, diff: DiffBundle) -> dict[str, set[
 
 
 def _iter_body_statements(body: list[ast.stmt]):
-    """Yield executable statements inside a function body, excluding docstrings and nested headers."""
     for stmt in body:
         if (
             isinstance(stmt, ast.Expr)
@@ -103,6 +105,40 @@ def _iter_body_statements(body: list[ast.stmt]):
         if isinstance(stmt, ast.Try):
             for handler in stmt.handlers:
                 yield from _iter_body_statements(handler.body)
+
+
+def parse_lcov_hits(lcov_text: str, repo_root: Path) -> dict[str, list[int]]:
+    """Parse LCOV coverage output (from Jest/Vitest/c8/Node) into repo-relative line hits."""
+    hits: dict[str, set[int]] = {}
+    current_rel = ""
+    for raw in lcov_text.splitlines():
+        if raw.startswith("SF:"):
+            sf = raw[3:].strip()
+            p = Path(sf)
+            try:
+                current_rel = p.resolve().relative_to(repo_root.resolve()).as_posix() if p.is_absolute() else p.as_posix()
+            except ValueError:
+                current_rel = p.as_posix()
+        elif raw.startswith("DA:") and current_rel:
+            parts = raw[3:].split(",")
+            if len(parts) >= 2 and int(parts[1]) > 0:
+                hits.setdefault(current_rel, set()).add(int(parts[0]))
+        elif raw == "end_of_record":
+            current_rel = ""
+    return {k: sorted(v) for k, v in hits.items()}
+
+
+def parse_go_coverprofile_hits(cover_text: str) -> dict[str, list[int]]:
+    """Parse Go `-coverprofile` output into covered line numbers keyed by file suffix/path."""
+    hits: dict[str, set[int]] = {}
+    for raw in cover_text.splitlines():
+        m = _GO_COVER_RE.match(raw.strip())
+        if not m or int(m.group(4)) <= 0:
+            continue
+        pkg_file, start_ln, end_ln = m.group(1), int(m.group(2)), int(m.group(3))
+        bucket = hits.setdefault(pkg_file, set())
+        bucket.update(range(start_ln, end_ln + 1))
+    return {k: sorted(v) for k, v in hits.items()}
 
 
 def _build_probe_command(
@@ -151,6 +187,11 @@ def _compute_diff_coverage(targets: dict[str, set[int]], hits_raw: dict) -> Diff
 
     for rel_path, expected_lines in sorted(targets.items()):
         hit_lines = set(hits_raw.get(rel_path, []))
+        if not hit_lines:
+            # Support Go module-prefixed paths in coverprofile
+            for k, lines in hits_raw.items():
+                if k.endswith(f"/{rel_path}") or k == rel_path:
+                    hit_lines.update(lines)
         total_exec += len(expected_lines)
         covered += len(expected_lines & hit_lines)
         missed = sorted(expected_lines - hit_lines)
@@ -166,22 +207,56 @@ def _compute_diff_coverage(targets: dict[str, set[int]], hits_raw: dict) -> Diff
     )
 
 
+def _measure_non_python_coverage(repo_root: Path, diff: DiffBundle, cfg: RunnerConfig) -> DiffCoverage | None:
+    lcov = repo_root / "coverage" / "lcov.info"
+    if lcov.is_file():
+        targets = {
+            f.path: set(f.added_line_numbers)
+            for f in diff.files
+            if f.status != "deleted" and f.path.endswith((".js", ".jsx", ".ts", ".tsx")) and f.added_line_numbers
+        }
+        if targets:
+            return _compute_diff_coverage(targets, parse_lcov_hits(lcov.read_text(encoding="utf-8", errors="ignore"), repo_root))
+
+    if "go test" in cfg.unit_test_cmd and shutil.which("go"):
+        targets = {
+            f.path: set(f.added_line_numbers)
+            for f in diff.files
+            if f.status != "deleted" and f.path.endswith(".go") and not f.path.endswith("_test.go") and f.added_line_numbers
+        }
+        if not targets:
+            return None
+        cover_out = repo_root / ".pr-sqa" / "go.cover"
+        cover_out.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            ["go", "test", f"-coverprofile={cover_out}", "./..."],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=min(cfg.timeout_seconds, 120),
+            check=False,
+        )
+        if proc.returncode == 0 and cover_out.is_file():
+            return _compute_diff_coverage(targets, parse_go_coverprofile_hits(cover_out.read_text(encoding="utf-8")))
+    return None
+
+
 def measure_diff_line_coverage(
     repo_root: Path,
     diff: DiffBundle,
     cfg: RunnerConfig,
 ) -> DiffCoverage | None:
-    """Measure how many added executable Python lines in the PR are executed by tests."""
+    """Measure executed vs missed added lines for Python, Go, or JS/TS LCOV suites."""
     if not cfg.measure_diff_coverage:
         return None
 
     probe_mode = "pytest" if "pytest" in cfg.unit_test_cmd else ("unittest" if "unittest" in cfg.unit_test_cmd else "")
     if not probe_mode:
-        return None
+        return _measure_non_python_coverage(repo_root, diff, cfg)
 
     targets = _executable_added_lines(repo_root, diff)
     if not targets:
-        return None
+        return _measure_non_python_coverage(repo_root, diff, cfg)
 
     probe_file = repo_root / ".pr-sqa" / "cov_probe.py"
     out_file = repo_root / ".pr-sqa" / "coverage_hits.json"

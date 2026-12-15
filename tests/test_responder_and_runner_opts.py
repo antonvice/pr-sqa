@@ -42,7 +42,7 @@ class TestResponderAndRunnerOptions(unittest.TestCase):
             self.assertIn("**Status:** PASS", add_test)
 
             rerun = handle_pr_reply(repo, "@pr-sqa rerun")
-            self.assertIn("PR SQA Report — **PASS**", rerun)
+            self.assertIn("pr-sqa (OpenCodeRabbit) — **PASS**", rerun)
 
             rc = main(["reply", "--repo", str(repo), "--comment", "@pr-sqa summarize blast radius"])
             self.assertEqual(rc, 0)

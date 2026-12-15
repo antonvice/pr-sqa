@@ -17,6 +17,7 @@ from pr_sqa import __version__
 from pr_sqa.config import load_config, save_env_key
 from pr_sqa.hooks import apply_proposed_edits, render_last_view, run_pre_push_hook
 from pr_sqa.llm.provider import build_llm_provider
+from pr_sqa.pipeline.evals import format_eval_markdown, run_eval_suite
 from pr_sqa.pipeline.orchestrator import run_pipeline
 from pr_sqa.pipeline.responder import handle_pr_reply
 from pr_sqa.templates import (
@@ -153,6 +154,13 @@ def _add_subparsers(parser: argparse.ArgumentParser) -> None:
     clean_p.add_argument("--repo", default=".", help="Path to git repository root.")
     clean_p.add_argument("--all", action="store_true", help="Also remove call-graph caches and baselines.")
 
+    eval_p = sub.add_parser("eval", help="Benchmark your configured LLM (e.g. Unsloth Qwen vs API) on seeded PR bugs.")
+    eval_p.add_argument("--repo", default=".", help="Path to git repository root.")
+    eval_p.add_argument("--mock", action="store_true", help="Run eval using offline mock provider.")
+    eval_p.add_argument("--provider", default=None, help="Override configured LLM provider.")
+    eval_p.add_argument("--model", default=None, help="Override configured LLM model.")
+    eval_p.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format.")
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -191,6 +199,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_doctor(Path(args.repo).resolve(), check_llm=args.check_llm)
     if args.command == "clean":
         return _cmd_clean(Path(args.repo).resolve(), remove_all=args.all)
+    if args.command == "eval":
+        return _cmd_eval(args)
     if args.command == "reply":
         return _cmd_reply(args)
     if args.command in {"run", "check"}:
@@ -272,6 +282,27 @@ def _cmd_use(repo_root: Path, preset: str, model: str | None, base_url: str | No
 def _replace_toml_key(content: str, key: str, value: str) -> str:
     pattern = re.compile(rf'^({re.escape(key)}\s*=\s*)"[^"]*"', re.MULTILINE)
     return pattern.sub(rf'\1"{value}"', content, count=1) if pattern.search(content) else content
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).resolve()
+    cfg = load_config(repo_root)
+    if args.mock:
+        cfg.llm.provider = "mock"
+    if args.provider:
+        cfg.llm.provider = args.provider
+    if args.model:
+        cfg.llm.model = args.model
+    try:
+        report = run_eval_suite(repo_root, config=cfg)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.format == "json":
+        print(json.dumps(dataclasses.asdict(report), indent=2))
+    else:
+        print(format_eval_markdown(report))
+    return 0
 
 
 def _cmd_reply(args: argparse.Namespace) -> int:

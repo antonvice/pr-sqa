@@ -9,6 +9,7 @@ from pathlib import Path
 
 from pr_sqa.config import ContextConfig
 from pr_sqa.context.call_graph import CallGraphIndex
+from pr_sqa.context.dependency_audit import run_dependency_audit
 from pr_sqa.context.diff_parser import collect_git_diff
 from pr_sqa.context.static_checks import assess_pr_risk, run_static_checks
 from pr_sqa.models import CallGraphImpact, ContextBundle, FileDiff
@@ -52,9 +53,13 @@ def collect_context(
         )
 
     def _get_static() -> list:
-        if not cfg.enable_static_checks:
-            return []
-        return run_static_checks(repo_root, diff)
+        res = run_static_checks(repo_root, diff) if cfg.enable_static_checks else []
+        if cfg.enable_dependency_audit and dependency_changes:
+            try:
+                res.extend(run_dependency_audit(repo_root, dependency_changes))
+            except Exception:
+                pass
+        return res
 
     dependency_changes = [
         f.path
@@ -71,6 +76,7 @@ def collect_context(
         docs_future = pool.submit(_read_ranked_doc_snippets, repo_root, cfg.docs_paths, diff.files)
         telemetry_future = pool.submit(_run_telemetry_hooks, repo_root, cfg.telemetry_hooks)
         static_future = pool.submit(_get_static)
+        learnings_future = pool.submit(_read_learnings, repo_root, cfg.learnings_path)
 
         call_graph = cg_future.result()
         recent_commits = commits_future.result()
@@ -79,6 +85,7 @@ def collect_context(
         doc_snippets = docs_future.result()
         telemetry_summary = telemetry_future.result()
         static_findings = static_future.result()
+        learnings = learnings_future.result()
 
     risk = assess_pr_risk(diff, call_graph, static_findings, dependency_changes=dependency_changes)
     pr_intent = infer_pr_intent(diff, recent_commits)
@@ -95,7 +102,25 @@ def collect_context(
         static_findings=static_findings,
         risk=risk,
         pr_intent=pr_intent,
+        learnings=learnings,
     )
+
+
+def _read_learnings(repo_root: Path, learnings_path: str) -> list[str]:
+    items: list[str] = []
+    for rel in (learnings_path, ".pr-sqa/learnings.md"):
+        target = repo_root / rel
+        if not target.is_file():
+            continue
+        for raw in target.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith(("- ", "* ")):
+                line = line[2:].strip()
+            if line and line not in items:
+                items.append(line)
+    return items[:25]
 
 
 def infer_pr_intent(diff: DiffBundle, recent_commits: list[str]) -> str:

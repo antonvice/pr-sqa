@@ -1,13 +1,14 @@
-"""Stages 1 & 2: Rubric-driven AI review with call-graph references, tools, and static merge."""
+"""Stages 1 & 2: Rubric-driven AI review with path rules, learnings, tools, and static merge."""
 
 from __future__ import annotations
 
+import fnmatch
 import json
 
 from pr_sqa.config import ReviewConfig
 from pr_sqa.llm.provider import LLMProvider
 from pr_sqa.llm.tools import RepoToolchain, run_json_tool_loop
-from pr_sqa.models import AnalysisResult, ContextBundle, Finding
+from pr_sqa.models import AnalysisResult, ContextBundle, Finding, PathRule
 
 _VALID_CATEGORIES = {"validity", "security", "conciseness", "optimization", "necessity"}
 
@@ -22,10 +23,12 @@ Review Rubric (evaluate all 5 criteria using concrete evidence from the diff, ca
 5. conciseness        - Dead code, duplicated logic, or concrete performance optimizations (ALWAYS severity='advisory').
 
 Rules:
+- Follow `team_learnings` and `matched_path_rules` when provided.
 - Do NOT repeat items already listed in `already_detected_static`.
 - Never guess what a caller or test file does if unsure: call `get_symbol_definition`, `get_callers_and_tests`, `read_file_lines`, or `search_repo` first.
 - Only mark `severity = "blocking"` when you have `confidence = "high"` evidence of a real correctness bug, broken caller contract, or exploitable security issue.
 - Style, conciseness, test-gap notes, and optimizations MUST use `severity = "advisory"`.
+- If you know an exact drop-in replacement for a flagged line, put it in `code_suggestion`.
 
 Return strict JSON:
 {
@@ -50,21 +53,47 @@ Return strict JSON:
       "summary": "short title",
       "evidence": "exact symbol, line, or caller snippet proving the issue",
       "explanation": "what happens and why",
-      "suggestion": "actionable improvement"
+      "suggestion": "actionable improvement",
+      "code_suggestion": ""
     }
   ]
 }
 """
 
+_COMPACT_SYSTEM_PROMPT = """You are PR SQA reviewing a PR diff and call-graph impact.
+Evaluate correctness, call_graph_safety, security, test_adequacy, and conciseness.
+Only mark severity="blocking" for real bugs, broken callers, or critical security issues.
+Return strict JSON: {"pr_intent": "...", "call_graph_impact_summary": "...", "rubric_scores": {"correctness":"pass","call_graph_safety":"pass","security":"pass","test_adequacy":"pass","conciseness":"pass"}, "valid": true, "summary": "...", "findings": [{"category":"validity","severity":"advisory","confidence":"high","file_path":"...","line":null,"summary":"...","evidence":"...","explanation":"...","suggestion":"...","code_suggestion":""}]}.
+"""
+
+
+def _match_path_rules(ctx: ContextBundle, rules: list[PathRule]) -> list[dict]:
+    matched: list[dict] = []
+    paths = [f.path for f in ctx.diff.files]
+    for rule in rules:
+        hits = [p for p in paths if fnmatch.fnmatch(p, rule.pattern)]
+        if hits:
+            matched.append(
+                {
+                    "pattern": rule.pattern,
+                    "strictness": rule.strictness,
+                    "instructions": rule.instructions,
+                    "files": hits,
+                }
+            )
+    return matched
+
 
 def _build_budgeted_payload_dict(
     ctx: ContextBundle,
+    review_cfg: ReviewConfig,
     budget_chars: int = 24000,
-    custom_instructions: str = "",
 ) -> dict:
     payload: dict = {
         "pr_intent_hint": ctx.pr_intent,
-        "custom_team_rules": custom_instructions,
+        "custom_team_rules": review_cfg.custom_instructions,
+        "team_learnings": ctx.learnings,
+        "matched_path_rules": _match_path_rules(ctx, review_cfg.path_rules),
         "risk_profile": {
             "level": ctx.risk.level if ctx.risk else "LOW",
             "score": ctx.risk.score if ctx.risk else 0,
@@ -106,7 +135,6 @@ def _build_budgeted_payload_dict(
     if len(json.dumps(payload)) <= budget_chars:
         return payload
 
-    # Progressive deterministic shedding while keeping valid JSON structure
     payload["docs"] = {}
     payload["recent_commits"] = payload["recent_commits"][:3]
     payload["file_history"] = {}
@@ -141,6 +169,10 @@ def _apply_review_policy(finding: Finding, review_cfg: ReviewConfig) -> Finding:
     ):
         severity = "advisory"
 
+    for rule in review_cfg.path_rules:
+        if fnmatch.fnmatch(finding.file_path, rule.pattern) and rule.strictness == "advisory":
+            severity = "advisory"
+
     return Finding(
         category=finding.category,
         severity=severity,
@@ -153,6 +185,7 @@ def _apply_review_policy(finding: Finding, review_cfg: ReviewConfig) -> Finding:
         rule_id=finding.rule_id,
         confidence=finding.confidence,
         evidence=finding.evidence,
+        code_suggestion=finding.code_suggestion,
     )
 
 
@@ -185,6 +218,7 @@ def _parse_ai_findings(raw: dict, review_cfg: ReviewConfig) -> list[Finding]:
                 source="ai",
                 confidence=confidence,  # type: ignore[arg-type]
                 evidence=str(item.get("evidence", "")),
+                code_suggestion=str(item.get("code_suggestion", "")),
             ),
             review_cfg,
         )
@@ -200,6 +234,7 @@ def analyze_pr(
     token_budget_chars: int = 24000,
     toolchain: RepoToolchain | None = None,
     max_tool_steps: int = 0,
+    compact_prompts: bool = False,
 ) -> AnalysisResult:
     """Run rubric-based AI review (with optional repo tools) and merge with static findings."""
     merged_findings: list[Finding] = [
@@ -218,12 +253,12 @@ def analyze_pr(
             call_graph_impact_summary="No code files modified.",
         )
 
-    payload_dict = _build_budgeted_payload_dict(
-        ctx,
-        budget_chars=token_budget_chars,
-        custom_instructions=review_cfg.custom_instructions,
-    )
-    raw = run_json_tool_loop(llm, _SYSTEM_PROMPT, payload_dict, toolchain=toolchain, max_steps=max_tool_steps)
+    effective_budget = min(token_budget_chars, 14000) if compact_prompts else token_budget_chars
+    payload_dict = _build_budgeted_payload_dict(ctx, review_cfg=review_cfg, budget_chars=effective_budget)
+    prompt = _COMPACT_SYSTEM_PROMPT if compact_prompts else _SYSTEM_PROMPT
+    steps = min(max_tool_steps, 2) if compact_prompts else max_tool_steps
+
+    raw = run_json_tool_loop(llm, prompt, payload_dict, toolchain=toolchain, max_steps=steps)
 
     for candidate in _parse_ai_findings(raw, review_cfg):
         key = (candidate.file_path, candidate.line, candidate.summary.lower())

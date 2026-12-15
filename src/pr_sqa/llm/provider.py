@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -9,6 +10,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from pr_sqa.config import LLMConfig
@@ -31,6 +33,7 @@ class LLMUsageSnapshot:
     latency_ms: int = 0
     model_used: str = ""
     fallback_used: bool = False
+    cache_hits: int = 0
 
 
 def extract_json_object(raw_text: str) -> dict:
@@ -254,7 +257,7 @@ class AnthropicLLMProvider(_BaseHTTPJsonProvider):
 
 
 class TrackedFallbackLLMProvider:
-    """Wraps primary + optional fallback provider with thread-safe token & latency tracking."""
+    """Wraps primary + optional fallback provider with disk caching, token, and latency tracking."""
 
     def __init__(
         self,
@@ -262,15 +265,51 @@ class TrackedFallbackLLMProvider:
         primary_label: str,
         fallback: LLMProvider | None = None,
         fallback_label: str = "",
+        cache_file: Path | None = None,
     ) -> None:
         self.primary = primary
         self.primary_label = primary_label
         self.fallback = fallback
         self.fallback_label = fallback_label
+        self.cache_file = cache_file
         self._lock = threading.Lock()
         self.stats = LLMUsageSnapshot(model_used=primary_label)
+        self._cache = self._load_cache()
+
+    def _load_cache(self) -> dict[str, dict]:
+        if self.cache_file is None or not self.cache_file.is_file():
+            return {}
+        try:
+            data = json.loads(self.cache_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_cache(self) -> None:
+        if self.cache_file is None:
+            return
+        try:
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            # Cap cache entries so disk footprint stays bounded
+            trimmed = dict(list(self._cache.items())[-200:])
+            self.cache_file.write_text(json.dumps(trimmed), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _cache_key(self, label: str, system_prompt: str, user_prompt: str) -> str:
+        raw = f"{label}\n{system_prompt}\n{user_prompt}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
+        use_cache = self.cache_file is not None and not self.primary_label.startswith("mock:")
+        key = self._cache_key(self.primary_label, system_prompt, user_prompt)
+        if use_cache:
+            with self._lock:
+                cached = self._cache.get(key)
+                if isinstance(cached, dict):
+                    self.stats.cache_hits += 1
+                    return json.loads(json.dumps(cached))
+
         start = time.monotonic()
         active_provider = self.primary
         active_label = self.primary_label
@@ -302,6 +341,9 @@ class TrackedFallbackLLMProvider:
             self.stats.model_used = active_label
             if used_fallback:
                 self.stats.fallback_used = True
+            if use_cache and not used_fallback:
+                self._cache[key] = result
+                self._save_cache()
 
         return result
 
@@ -317,8 +359,8 @@ def _build_single_provider(cfg: LLMConfig) -> LLMProvider:
     raise ValueError(f"Unsupported LLM provider: {cfg.provider}")
 
 
-def build_llm_provider(cfg: LLMConfig) -> TrackedFallbackLLMProvider:
-    """Build a telemetry-tracked provider with optional automatic fallback on failure."""
+def build_llm_provider(cfg: LLMConfig, repo_root: Path | None = None) -> TrackedFallbackLLMProvider:
+    """Build a telemetry-tracked, disk-cached provider with optional fallback failover."""
     primary = _build_single_provider(cfg)
     primary_label = f"{cfg.provider}:{cfg.model}"
 
@@ -337,9 +379,11 @@ def build_llm_provider(cfg: LLMConfig) -> TrackedFallbackLLMProvider:
         fallback = _build_single_provider(fb_cfg)
         fallback_label = f"{fb_cfg.provider}:{fb_cfg.model}"
 
+    cache_file = (repo_root / cfg.cache_path) if (repo_root is not None and cfg.enable_cache) else None
     return TrackedFallbackLLMProvider(
         primary=primary,
         primary_label=primary_label,
         fallback=fallback,
         fallback_label=fallback_label,
+        cache_file=cache_file,
     )

@@ -101,14 +101,37 @@ def choose_persistence(ctx: ContextBundle, cfg: TestsConfig) -> Literal["ephemer
     return "ephemeral"
 
 
-def _sanitize_python_filename(raw_name: str, kind: str) -> str:
+def _detect_target_language(ctx: ContextBundle) -> str:
+    exts = [Path(f.path).suffix.lower() for f in ctx.diff.files if f.status != "deleted"]
+    if any(e in {".ts", ".tsx"} for e in exts):
+        return "typescript"
+    if any(e in {".js", ".jsx", ".mjs"} for e in exts):
+        return "javascript"
+    if ".go" in exts:
+        return "go"
+    if ".rs" in exts:
+        return "rust"
+    return "python"
+
+
+def _sanitize_filename_for_lang(raw_name: str, kind: str, lang: str) -> str:
     stem = Path(raw_name).stem
+    for suffix in (".test", "_test"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
     safe_stem = _SAFE_STEM_RE.sub("_", stem).strip("_") or "generated"
-    if kind == "benchmark":
-        if not safe_stem.startswith("bench_"):
-            safe_stem = f"bench_{safe_stem}"
-    elif not safe_stem.startswith("test_"):
-        safe_stem = f"test_{safe_stem}"
+
+    if lang == "python":
+        if kind == "benchmark":
+            return f"{safe_stem if safe_stem.startswith('bench_') else 'bench_' + safe_stem}.py"
+        return f"{safe_stem if safe_stem.startswith('test_') else 'test_' + safe_stem}.py"
+    if lang in {"javascript", "typescript"}:
+        ext = ".test.ts" if lang == "typescript" else ".test.mjs"
+        return f"{safe_stem}{ext}"
+    if lang == "go":
+        return f"{safe_stem}_test.go"
+    if lang == "rust":
+        return f"{safe_stem}_test.rs"
     return f"{safe_stem}.py"
 
 
@@ -119,30 +142,53 @@ def _contains_test_case(tree: ast.Module) -> bool:
     return False
 
 
-def _unique_filename(raw_name: str, kind: str, used_names: set[str]) -> str:
-    base = _sanitize_python_filename(raw_name, kind)
+def _validate_synthesized_code(content: str, kind: str, lang: str) -> bool:
+    if lang == "python":
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            return False
+        if kind in {"unit_test", "integration_test"} and not _contains_test_case(tree):
+            return False
+        return True
+
+    if content.count("{") != content.count("}") or content.count("(") != content.count(")"):
+        return False
+    if kind in {"unit_test", "integration_test"}:
+        return any(tok in content for tok in ("test(", "it(", "func Test", "#[test]"))
+    return True
+
+
+def _unique_filename(raw_name: str, kind: str, used_names: set[str], lang: str = "python") -> str:
+    base = _sanitize_filename_for_lang(raw_name, kind, lang)
     if base not in used_names:
         used_names.add(base)
         return base
-    stem = Path(base).stem
+    p = Path(base)
+    stem, suffix = p.stem, "".join(p.suffixes) or p.suffix
+    if base.endswith(".test.mjs"):
+        stem, suffix = base[:-9], ".test.mjs"
+    elif base.endswith(".test.ts"):
+        stem, suffix = base[:-8], ".test.ts"
     idx = 2
-    while f"{stem}_{idx}.py" in used_names:
+    while f"{stem}_{idx}{suffix}" in used_names:
         idx += 1
-    unique = f"{stem}_{idx}.py"
+    unique = f"{stem}_{idx}{suffix}"
     used_names.add(unique)
     return unique
 
 
 def _collect_file_excerpts(repo_root: Path, ctx: ContextBundle, max_files: int = 3) -> dict[str, str]:
     excerpts: dict[str, str] = {}
+    code_exts = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".rs")
     for fdiff in ctx.diff.files:
-        if fdiff.status == "deleted" or not fdiff.path.endswith(".py"):
+        if fdiff.status == "deleted" or not fdiff.path.endswith(code_exts):
             continue
         if Path(fdiff.path).name.startswith("test_"):
             continue
         target = repo_root / fdiff.path
         if target.is_file():
-            excerpts[fdiff.path] = target.read_text(encoding="utf-8", errors="ignore")[:2500]
+            excerpts[fdiff.path] = target.read_text(encoding="utf-8", errors="ignore")[:2200]
         if len(excerpts) >= max_files:
             break
     return excerpts
@@ -303,12 +349,14 @@ def _build_synth_payload_dict(
     cfg: TestsConfig,
     budget_chars: int = 20000,
 ) -> dict:
+    lang = _detect_target_language(ctx)
     import_hint = (
         "Import modules from `src/` directly (e.g. `from pr_sqa... import ...`), PYTHONPATH includes `src`."
-        if (repo_root / "src").is_dir()
-        else "Import modules relative to repository root."
+        if (repo_root / "src").is_dir() and lang == "python"
+        else f"Target language is `{lang}`; write valid runnable `{lang}` tests."
     )
     payload: dict = {
+        "target_language": lang,
         "pr_intent": ctx.pr_intent,
         "import_root_hint": import_hint,
         "changed_files": [f.path for f in ctx.diff.files],
@@ -342,6 +390,7 @@ def _materialize_generated_artifacts(
     cfg: TestsConfig,
     persistence: Literal["ephemeral", "permanent"],
     target_dir: Path,
+    lang: str = "python",
 ) -> list[GeneratedArtifact]:
     artifacts: list[GeneratedArtifact] = []
     used_names: set[str] = set()
@@ -356,16 +405,10 @@ def _materialize_generated_artifacts(
         if kind not in {"unit_test", "integration_test", "benchmark"}:
             kind = "unit_test"
         content = str(item.get("content", "")).strip()
-        if not content:
-            continue
-        try:
-            tree = ast.parse(content)
-        except SyntaxError:
-            continue
-        if kind in {"unit_test", "integration_test"} and not _contains_test_case(tree):
+        if not content or not _validate_synthesized_code(content, kind, lang):
             continue
 
-        filename = _unique_filename(str(item.get("filename", "test_generated.py")), kind, used_names)
+        filename = _unique_filename(str(item.get("filename", "test_generated.py")), kind, used_names, lang=lang)
         dest = target_dir / filename
         normalized_content = content + "\n"
         dest.write_text(normalized_content, encoding="utf-8")
@@ -388,6 +431,7 @@ def plan_and_synthesize_tests(
     cfg: TestsConfig,
     toolchain: RepoToolchain | None = None,
     max_tool_steps: int = 0,
+    compact_prompts: bool = False,
 ) -> TestSynthesisOutcome:
     """Plan tests, synthesize new tests/benchmarks, and propose/verify edits to existing tests."""
     if not cfg.synthesize_tests or not ctx.diff.files:
@@ -401,11 +445,14 @@ def plan_and_synthesize_tests(
         if not init_file.exists():
             init_file.write_text("", encoding="utf-8")
 
-    payload_dict = _build_synth_payload_dict(repo_root, ctx, cfg)
-    raw = run_json_tool_loop(llm, _SYSTEM_PROMPT, payload_dict, toolchain=toolchain, max_steps=max_tool_steps)
+    budget = 14000 if compact_prompts else 20000
+    steps = min(max_tool_steps, 2) if compact_prompts else max_tool_steps
+    payload_dict = _build_synth_payload_dict(repo_root, ctx, cfg, budget_chars=budget)
+    lang = str(payload_dict.get("target_language", "python"))
+    raw = run_json_tool_loop(llm, _SYSTEM_PROMPT, payload_dict, toolchain=toolchain, max_steps=steps)
 
     return TestSynthesisOutcome(
-        artifacts=_materialize_generated_artifacts(repo_root, raw, cfg, persistence, target_dir),
+        artifacts=_materialize_generated_artifacts(repo_root, raw, cfg, persistence, target_dir, lang=lang),
         suggested_tests=_parse_suggestions(list(raw.get("suggested_tests", []))),
         proposed_edits=_process_test_edits(repo_root, list(raw.get("test_edits", [])), cfg),
     )

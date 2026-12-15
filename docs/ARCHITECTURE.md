@@ -1,15 +1,15 @@
-# PR SQA Architecture
+# pr-sqa (OpenCodeRabbit) Architecture
 
 ## Core Design Principle: Deterministic System First, AI Only Where Needed
 
 Most of the pipeline is **pure deterministic code (no AI)**:
 - Git diff parsing (merge-base `...`, fallback `..`, `WORKING` tree diffs, added line numbers, ignore patterns) (`pr_sqa.context.diff_parser`)
-- Incremental cached multi-language call-graph indexing (Python AST + JS/TS + Go + Rust), affected-test discovery, & cycle-safe BFS blast-radius traversal (`pr_sqa.context.call_graph`)
-- AST & hunk secret/security-sink scanning, complexity/unused-import hygiene checks, and deterministic PR risk scoring (`pr_sqa.context.static_checks`)
-- Parallel collection of per-file git history, historical co-change coupling, keyword-ranked doc snippets, and telemetry hooks (`pr_sqa.context.collector`)
-- Ephemeral vs. permanent test persistence decision & Python syntax validation (`pr_sqa.pipeline.test_synth`)
-- Affected-tests-first fast-path, parallel/fail-fast execution, auto-built Docker isolation (`--network=none`, CPU/RAM/timeout bounds), stdlib `trace` diff-line coverage (`pr_sqa.pipeline.coverage_tracker`), and benchmark baseline comparison (`pr_sqa.pipeline.runner`)
-- Non-blocking verdict enforcement, SARIF 2.1.0 export, optional inline diff review annotations, idempotent GitHub PR comment upserts (`pr_sqa.pipeline.reporter`), and interactive `@pr-sqa` PR replies (`pr_sqa.pipeline.responder`)
+- Incremental cached multi-language call-graph indexing (Python AST + JS/TS + Go + Rust + optional `tree-sitter` hook), affected-test discovery, & cycle-safe BFS blast-radius traversal (`pr_sqa.context.call_graph`)
+- AST & hunk secret/security-sink scanning, complexity/unused-import hygiene, dependency CVE audits (`pr_sqa.context.dependency_audit`), and deterministic PR risk scoring (`pr_sqa.context.static_checks`)
+- Parallel collection of per-file git history, historical co-change coupling, keyword-ranked doc snippets, team learnings (`pr-sqa-learnings.md`), and telemetry hooks (`pr_sqa.context.collector`)
+- Ephemeral vs. permanent test persistence decision & Python/JS/TS/Go/Rust test validation (`pr_sqa.pipeline.test_synth`)
+- Affected-tests-first fast-path, parallel/fail-fast execution, auto-built Docker isolation (`--network=none`) & Docker Compose sidecars (`pr_sqa.pipeline.runner`), polyglot diff-line coverage (`pr_sqa.pipeline.coverage_tracker`), and benchmark baseline comparison
+- Non-blocking verdict enforcement, Mermaid call-graph diagram, Walkthrough table, SARIF 2.1.0 export, GitHub Check Runs, inline ```` ```suggestion ```` blocks, GitHub/GitLab comment upserts (`pr_sqa.pipeline.reporter`), interactive `@pr-sqa` replies (`pr_sqa.pipeline.responder`), and built-in model eval benchmark (`pr_sqa.pipeline.evals`)
 
 **AI is isolated behind `pr_sqa.llm.provider.LLMProvider`** with bounded read-only repo tools (`pr_sqa.llm.tools.RepoToolchain`) and runs **in parallel** for exactly two tasks:
 1. Rubric-scored diff + whole-call-graph + caller/test reference + static-context analysis (`analyzer.py`).

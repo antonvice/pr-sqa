@@ -12,6 +12,8 @@ temperature = 0.1
 timeout_seconds = 180
 max_retries = 1
 max_tool_steps = 3
+enable_cache = true
+compact_prompts = false
 # fallback_provider = "ollama"
 # fallback_model = "llama3.1:8b"
 # fallback_base_url = "http://localhost:11434/v1"
@@ -25,6 +27,8 @@ git_history_commits = 10
 docs_paths = ["README.md", "docs"]
 telemetry_hooks = []
 enable_static_checks = true
+enable_dependency_audit = true
+learnings_path = "pr-sqa-learnings.md"
 token_budget_chars = 24000
 
 [tests]
@@ -66,6 +70,9 @@ block_on_test_failure = true
 block_on_security_critical = true
 block_on_style_or_optimization = false
 post_inline_comments = false
+post_check_run = false
+mermaid_diagram = true
+walkthrough_table = true
 ignore_rules = []
 custom_instructions = ""
 """
@@ -166,7 +173,7 @@ pr_sqa:
     - apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
     - pip install --no-cache-dir "${PR_SQA_PACKAGE_SPEC:-git+https://github.com/YOUR_ORG/pr-sqa.git}"
   script:
-    - pr-sqa run --base "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --head "HEAD" --format markdown --output .pr-sqa/report.md
+    - pr-sqa run --base "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --head "HEAD" --post-comment --format markdown --output .pr-sqa/report.md
   artifacts:
     when: always
     paths:

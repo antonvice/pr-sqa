@@ -190,7 +190,7 @@ class CallGraphIndex:
             )
             signatures[mod_fq] = rel_path
 
-        return {"sig": sig_key, "calls": calls, "signatures": signatures}
+        return {"sig": sig_key, "calls": calls, "signatures": signatures, "parser": _polyglot_parser_name()}
 
     def _ingest_entry(self, rel_path: str, entry: dict) -> None:
         for mod in entry.get("imports", []):
@@ -374,6 +374,15 @@ class CallGraphIndex:
             cache_path.write_text(json.dumps(data), encoding="utf-8")
         except OSError:
             pass
+
+
+def _polyglot_parser_name() -> str:
+    """Use optional tree_sitter when installed, otherwise built-in regex extraction."""
+    try:
+        import tree_sitter  # type: ignore  # noqa: F401
+        return "tree-sitter-available"
+    except ImportError:
+        return "regex"
 
 
 def _is_test_file(path: str) -> bool:

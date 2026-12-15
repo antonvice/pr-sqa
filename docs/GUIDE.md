@@ -1,4 +1,4 @@
-# PR SQA Installation & Customer Usage Guide
+# pr-sqa (OpenCodeRabbit) Installation & Customer Usage Guide
 
 This guide covers two workflows:
 1. **[Part 1 — Installing PR SQA in a Repository](#part-1--installing-pr-sqa-in-a-repository)** (for developers & maintainers)
@@ -59,6 +59,26 @@ Need custom init only? You can still run `pr-sqa init` directly:
 - `--ci github|gitlab|both|none`: choose GitHub Actions, GitLab CI (`.gitlab-ci.yml`), both, or skip CI files (`--no-ci` is an alias for `--ci none`).
 - `--with-hook`: install `.git/hooks/pre-push`.
 - `--force`: overwrite existing `pr-sqa.toml`, workflow, and hook files.
+
+### Step 2b (Alternative): 6-Line GitHub Composite Action (`action.yml`)
+
+Instead of maintaining a multi-step workflow file, any repository can use `action.yml` directly:
+
+```yaml
+on: [pull_request]
+jobs:
+  pr-sqa:
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pull-requests: write }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: YOUR_ORG/pr-sqa@main
+        with:
+          provider: openai_compat
+          model: gpt-4o-mini
+          api_key: ${{ secrets.PR_SQA_LLM_API_KEY }}
+```
 
 ### Step 3: Verify Environment Readiness
 
@@ -246,7 +266,9 @@ fallback_base_url = "http://localhost:11434/v1"
 - Suppress a specific line or rule inline in Python: `# pr-sqa: ignore` or `# pr-sqa: ignore[PY-DEEP-NESTING]`
 - Suppress project-wide in `pr-sqa.toml`: `ignore_rules = ["PY-LONG-FUNCTION"]`
 - Add repo-specific review guidelines in `pr-sqa.toml`: `custom_instructions = "All DB queries must enforce tenant_id filtering."`
-- Clean local temporary `.pr-sqa/` test artifacts anytime via `pr-sqa clean` (`--all` also resets caches).
+- **Benchmark Models (`pr-sqa eval`)**: Run `./pr-sqa eval` (or `./pr-sqa eval --mock`) to measure JSON validity and bug detection across seeded PR fixtures when comparing Unsloth Qwen vs. cloud models.
+- **Persistent Team Learnings**: Comment `@pr-sqa remember <rule>` on a PR (or add bullets to `pr-sqa-learnings.md`) and every future review applies them automatically.
+- **Path-Scoped Rules**: Configure `[[review.path_rules]]` in `pr-sqa.toml` to enforce strict checks on `src/auth/**` while keeping `scripts/**` advisory.
 
 ### 5. Security & Isolation Checklist
 

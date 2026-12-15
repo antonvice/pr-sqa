@@ -40,7 +40,7 @@ class TestOrchestrator(unittest.TestCase):
             self.assertTrue(report.verification.all_passed)
             self.assertEqual(len(report.generated_artifacts), 1)
             self.assertEqual(report.generated_artifacts[0].persistence, "ephemeral")
-            self.assertIn("PR SQA Report — **PASS**", report.markdown)
+            self.assertIn("pr-sqa (OpenCodeRabbit) — **PASS**", report.markdown)
 
 
 if __name__ == "__main__":

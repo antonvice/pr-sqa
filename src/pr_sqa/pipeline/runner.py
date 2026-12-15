@@ -118,8 +118,17 @@ def run_verification(
             return VerificationResult(mode=mode, suites=suites, benchmarks=[], coverage=None)
 
     planned: list[tuple[str, str]] = [("unit-tests", cfg.unit_test_cmd)]
+    compose_ran = False
     if cfg.integration_test_cmd and cfg.integration_test_cmd != cfg.unit_test_cmd:
-        planned.append(("integration-tests", cfg.integration_test_cmd))
+        if mode == "docker" and cfg.docker_compose_file and (repo_root / cfg.docker_compose_file).is_file():
+            suites.append(_exec_compose_suite(repo_root, cfg, "integration-tests (compose)", cfg.integration_test_cmd))
+            compose_ran = True
+        else:
+            planned.append(("integration-tests", cfg.integration_test_cmd))
+    elif mode == "docker" and cfg.docker_compose_file and (repo_root / cfg.docker_compose_file).is_file() and cfg.integration_test_cmd:
+        suites.append(_exec_compose_suite(repo_root, cfg, "integration-tests (compose)", cfg.integration_test_cmd))
+        compose_ran = True
+    _ = compose_ran
 
     ephemeral_dirs = sorted(
         {
@@ -264,6 +273,60 @@ def _local_env(repo_root: Path) -> dict[str, str]:
             env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing_pp}" if existing_pp else src_str
 
     return env
+
+
+def _exec_compose_suite(repo_root: Path, cfg: RunnerConfig, name: str, inner_cmd: str) -> SuiteRunResult:
+    """Run integration suite inside a Docker Compose sidecar environment and tear down cleanly."""
+    if shutil.which("docker") is None:
+        return SuiteRunResult(
+            name=name,
+            command=inner_cmd,
+            passed=False,
+            exit_code=127,
+            duration_seconds=0.0,
+            stderr="Docker Compose requested, but `docker` binary was not found on PATH.",
+        )
+
+    service = cfg.docker_compose_service or "app"
+    compose_file = cfg.docker_compose_file
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(
+            ["docker", "compose", "-f", compose_file, "run", "--rm", service, "sh", "-c", inner_cmd],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=cfg.timeout_seconds,
+            check=False,
+        )
+        duration = time.monotonic() - start
+        return SuiteRunResult(
+            name=name,
+            command=inner_cmd,
+            passed=(proc.returncode == 0),
+            exit_code=proc.returncode,
+            duration_seconds=round(duration, 3),
+            stdout=proc.stdout[-4000:],
+            stderr=proc.stderr[-4000:],
+        )
+    except subprocess.TimeoutExpired as exc:
+        return SuiteRunResult(
+            name=name,
+            command=inner_cmd,
+            passed=False,
+            exit_code=124,
+            duration_seconds=round(time.monotonic() - start, 3),
+            stdout=str(exc.stdout or "")[-2000:],
+            stderr=f"Compose suite timed out after {cfg.timeout_seconds}s",
+        )
+    finally:
+        subprocess.run(
+            ["docker", "compose", "-f", compose_file, "down", "--remove-orphans"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
 
 def _exec_suite(repo_root: Path, cfg: RunnerConfig, name: str, inner_cmd: str) -> SuiteRunResult:

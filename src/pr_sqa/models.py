@@ -42,6 +42,13 @@ class CallGraphImpact:
 
 
 @dataclass(slots=True)
+class PathRule:
+    pattern: str
+    instructions: str
+    strictness: Literal["default", "strict", "advisory"] = "default"
+
+
+@dataclass(slots=True)
 class Finding:
     category: Literal["validity", "security", "conciseness", "optimization", "necessity"]
     severity: Literal["blocking", "advisory"]
@@ -54,6 +61,7 @@ class Finding:
     rule_id: str = ""
     confidence: Literal["high", "medium", "low"] = "high"
     evidence: str = ""
+    code_suggestion: str = ""
 
 
 @dataclass(slots=True)
@@ -76,6 +84,7 @@ class ContextBundle:
     static_findings: list[Finding] = field(default_factory=list)
     risk: RiskAssessment | None = None
     pr_intent: str = "mixed"
+    learnings: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -159,6 +168,7 @@ class PipelineTelemetry:
     completion_tokens: int = 0
     model_used: str = ""
     fallback_used: bool = False
+    cache_hits: int = 0
 
 
 @dataclass(slots=True)
