@@ -14,7 +14,8 @@ import sys
 from pathlib import Path
 
 from pr_sqa import __version__
-from pr_sqa.config import load_config
+from pr_sqa.config import load_config, save_env_key
+from pr_sqa.hooks import apply_proposed_edits, render_last_view, run_pre_push_hook
 from pr_sqa.llm.provider import build_llm_provider
 from pr_sqa.pipeline.orchestrator import run_pipeline
 from pr_sqa.pipeline.responder import handle_pr_reply
@@ -48,13 +49,13 @@ LLM_PRESETS: dict[str, tuple[str, str, str, str]] = {
         "openai_compat",
         "gpt-4o-mini",
         "https://api.openai.com/v1",
-        "Set: export PR_SQA_LLM_API_KEY=sk-...",
+        "Set: export PR_SQA_LLM_API_KEY=sk-... (or pass --api-key during `pr-sqa setup`)",
     ),
     "anthropic": (
         "anthropic",
         "claude-sonnet-4-20250514",
         "https://api.anthropic.com/v1",
-        "Set: export PR_SQA_LLM_API_KEY=sk-ant-...",
+        "Set: export PR_SQA_LLM_API_KEY=sk-ant-... (or pass --api-key during `pr-sqa setup`)",
     ),
     "mock": (
         "mock",
@@ -74,22 +75,23 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mode", choices=["local", "docker"], default=None, help="Override runner mode.")
     p.add_argument("--fail-fast", action="store_true", help="Abort remaining suites on first failure.")
     p.add_argument("--parallel-suites", action="store_true", help="Run test suites concurrently.")
-    p.add_argument(
-        "--apply-test-edits",
-        action="store_true",
-        help="Apply validated AI test updates directly to existing test files.",
-    )
+    p.add_argument("--apply-test-edits", action="store_true", help="Apply validated AI test updates directly.")
     p.add_argument("--format", choices=["markdown", "json", "sarif"], default="markdown", help="Output format.")
     p.add_argument("--output", default=None, help="Optional file path to write report.")
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="pr-sqa",
-        description="Deterministic-first PR SQA pipeline (open-source CodeRabbit alternative).",
-    )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+def _add_subparsers(parser: argparse.ArgumentParser) -> None:
     sub = parser.add_subparsers(dest="command")
+
+    setup_p = sub.add_parser("setup", help="One-command setup: config, LLM preset/key, pre-push hook, and PR CI.")
+    setup_p.add_argument("--repo", default=".", help="Target repository root.")
+    setup_p.add_argument("--preset", choices=sorted(LLM_PRESETS.keys()), default="unsloth-qwen", help="LLM preset.")
+    setup_p.add_argument("--api-key", default=None, help="Optional API key saved privately in .pr-sqa/env.")
+    setup_p.add_argument("--model", default=None, help="Optional custom model name override.")
+    setup_p.add_argument("--base-url", default=None, help="Optional custom base URL override.")
+    setup_p.add_argument("--ci", choices=["github", "gitlab", "both", "none"], default="github", help="PR CI workflow.")
+    setup_p.add_argument("--no-hook", action="store_true", help="Skip installing .git/hooks/pre-push.")
+    setup_p.add_argument("--force", action="store_true", help="Overwrite existing config/workflow/hook files.")
 
     check_p = sub.add_parser("check", help="Auto-detect your changes and run PR SQA (dead-simple default).")
     _add_common_run_flags(check_p)
@@ -103,7 +105,23 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--ephemeral", action="store_true", help="Force synthesized tests into ephemeral dir.")
     run_p.add_argument("--post-comment", action="store_true", help="Post/update report on GitHub PR.")
 
-    use_p = sub.add_parser("use", help="Switch LLM preset in pr-sqa.toml (e.g. unsloth-qwen, openai, anthropic, mock).")
+    view_p = sub.add_parser("view", aliases=["last"], help="View the last report, created tests, and test edits.")
+    view_p.add_argument("--repo", default=".", help="Path to git repository root.")
+    view_p.add_argument("--tests", action="store_true", help="Print full contents of generated test files.")
+    view_p.add_argument("--edits", action="store_true", help="Print full contents of proposed test edits.")
+    view_p.add_argument("--json", action="store_true", help="Print raw JSON report.")
+
+    apply_p = sub.add_parser("apply-edits", help="Apply verified proposed edits from last run to existing tests.")
+    apply_p.add_argument("--repo", default=".", help="Path to git repository root.")
+    apply_p.add_argument("--all", action="store_true", help="Also apply unverified (non-failing) edits.")
+
+    hook_p = sub.add_parser("hook-run", help="Internal pre-push hook runner invoked by .git/hooks/pre-push.")
+    hook_p.add_argument("remote_name", nargs="?", default="")
+    hook_p.add_argument("remote_url", nargs="?", default="")
+    hook_p.add_argument("--repo", default=".", help="Path to git repository root.")
+    hook_p.add_argument("--mock", action="store_true", help="Force mock provider.")
+
+    use_p = sub.add_parser("use", help="Switch LLM preset in pr-sqa.toml.")
     use_p.add_argument("preset", choices=sorted(LLM_PRESETS.keys()), help="LLM preset name.")
     use_p.add_argument("--repo", default=".", help="Target repository root.")
     use_p.add_argument("--model", default=None, help="Optional custom model name override.")
@@ -113,7 +131,7 @@ def _build_parser() -> argparse.ArgumentParser:
     init_p.add_argument("--repo", default=".", help="Target git repository root.")
     init_p.add_argument("--force", action="store_true", help="Overwrite existing config/workflow files.")
     init_p.add_argument("--no-ci", action="store_true", help="Alias for --ci none.")
-    init_p.add_argument("--ci", choices=["github", "gitlab", "both", "none"], default="github", help="CI workflow template.")
+    init_p.add_argument("--ci", choices=["github", "gitlab", "both", "none"], default="github", help="CI workflow.")
     init_p.add_argument("--with-hook", action="store_true", help="Install local .git/hooks/pre-push hook.")
 
     reply_p = sub.add_parser("reply", help="Ask a question or command (@pr-sqa) about current changes.")
@@ -134,20 +152,41 @@ def _build_parser() -> argparse.ArgumentParser:
     clean_p = sub.add_parser("clean", help="Remove ephemeral PR SQA tests and temporary probes.")
     clean_p.add_argument("--repo", default=".", help="Path to git repository root.")
     clean_p.add_argument("--all", action="store_true", help="Also remove call-graph caches and baselines.")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pr-sqa",
+        description="Deterministic-first PR SQA pipeline (open-source CodeRabbit alternative).",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    _add_subparsers(parser)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    effective_argv = list(sys.argv[1:] if argv is None else argv)
-    if not effective_argv:
-        effective_argv = ["check"]
-
+    effective_argv = list(sys.argv[1:] if argv is None else argv) or ["check"]
     args = _build_parser().parse_args(effective_argv)
+
+    if args.command == "setup":
+        return _cmd_setup(args)
     if args.command == "init":
         ci_choice = "none" if args.no_ci else args.ci
         return _cmd_init(Path(args.repo).resolve(), force=args.force, ci_provider=ci_choice, with_hook=args.with_hook)
     if args.command == "use":
         return _cmd_use(Path(args.repo).resolve(), args.preset, model=args.model, base_url=args.base_url)
+    if args.command in {"view", "last"}:
+        rc, text = render_last_view(Path(args.repo).resolve(), show_tests=args.tests, show_edits=args.edits, as_json=args.json)
+        print(text)
+        return rc
+    if args.command == "apply-edits":
+        rc, msgs = apply_proposed_edits(Path(args.repo).resolve(), include_unverified=args.all)
+        for m in msgs:
+            print(f"Applied: {m}" if rc == 0 and not m.startswith("No ") else m)
+        return rc
+    if args.command == "hook-run":
+        stdin_text = "" if sys.stdin.isatty() else sys.stdin.read()
+        return run_pre_push_hook(Path(args.repo).resolve(), stdin_text, force_mock=args.mock)
     if args.command == "doctor":
         return _cmd_doctor(Path(args.repo).resolve(), check_llm=args.check_llm)
     if args.command == "clean":
@@ -157,6 +196,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in {"run", "check"}:
         return _cmd_run(args, is_check=(args.command == "check"))
     return 2
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).resolve()
+    _cmd_init(repo_root, force=args.force, ci_provider=args.ci, with_hook=not args.no_hook)
+    _cmd_use(repo_root, args.preset, model=args.model, base_url=args.base_url)
+
+    if args.api_key:
+        env_path = save_env_key(repo_root, "PR_SQA_LLM_API_KEY", args.api_key)
+        print(f"Saved PR_SQA_LLM_API_KEY privately to {env_path}")
+
+    print("\nSetup complete! Workflow:")
+    print("  1. On `git push`: `.git/hooks/pre-push` verifies pushed commits and saves results to `.pr-sqa/`.")
+    print("  2. Inspect created tests & comments anytime: `./pr-sqa view --tests --edits` (or `pr-sqa view`).")
+    if args.ci != "none":
+        print("  3. Post-push on GitHub PR: `.github/workflows/pr-sqa.yml` runs on PR open/update & posts PR comments.")
+        if args.preset in {"openai", "anthropic"}:
+            print("     Remember to add `PR_SQA_LLM_API_KEY` in GitHub Repo -> Settings -> Secrets -> Actions.")
+    return 0
 
 
 def _auto_detect_refs(repo_root: Path) -> tuple[str, str]:
@@ -213,9 +271,7 @@ def _cmd_use(repo_root: Path, preset: str, model: str | None, base_url: str | No
 
 def _replace_toml_key(content: str, key: str, value: str) -> str:
     pattern = re.compile(rf'^({re.escape(key)}\s*=\s*)"[^"]*"', re.MULTILINE)
-    if pattern.search(content):
-        return pattern.sub(rf'\1"{value}"', content, count=1)
-    return content
+    return pattern.sub(rf'\1"{value}"', content, count=1) if pattern.search(content) else content
 
 
 def _cmd_reply(args: argparse.Namespace) -> int:
@@ -233,15 +289,12 @@ def _cmd_reply(args: argparse.Namespace) -> int:
         return 2
 
     auto_base, auto_head = _auto_detect_refs(repo_root)
-    base_ref = args.base or auto_base
-    head_ref = args.head or auto_head
-
     try:
         reply_md = handle_pr_reply(
             repo_root=repo_root,
             comment_body=body,
-            base_ref=base_ref,
-            head_ref=head_ref,
+            base_ref=args.base or auto_base,
+            head_ref=args.head or auto_head,
             config=cfg,
             post_comment=args.post_comment,
         )
@@ -296,11 +349,10 @@ def _cmd_run(args: argparse.Namespace, is_check: bool = False) -> int:
         return 1
 
     rendered = _format_output(report, args.format)
-    default_out = (repo_root / ".pr-sqa" / "last_report.md") if is_check else None
-    out_target = Path(args.output) if args.output else default_out
-    if out_target is not None:
-        out_target.parent.mkdir(parents=True, exist_ok=True)
-        out_target.write_text(rendered + "\n", encoding="utf-8")
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
 
     print(rendered)
     return 0 if report.verdict == "PASS" else 1
@@ -324,7 +376,7 @@ def _cmd_clean(repo_root: Path, remove_all: bool = False) -> int:
         print(f"Removed {sqa_dir}")
         return 0
 
-    for rel in ("generated_tests", "proposed_edits", "cov_probe.py", "coverage_hits.json", "last_report.md"):
+    for rel in ("generated_tests", "proposed_edits", "cov_probe.py", "coverage_hits.json", "last_report.md", "last_report.json"):
         target = sqa_dir / rel
         if target.is_dir():
             shutil.rmtree(target, ignore_errors=True)
@@ -394,6 +446,8 @@ def _cmd_init(repo_root: Path, force: bool, ci_provider: str, with_hook: bool) -
                 hook_file.write_text(PRE_PUSH_HOOK, encoding="utf-8")
                 hook_file.chmod(hook_file.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
                 print(f"Installed {hook_file}")
+            else:
+                print(f"Skipped {hook_file} (already exists; pass --force to overwrite)")
 
     gitignore = repo_root / ".gitignore"
     existing_gi = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
@@ -419,6 +473,7 @@ def _cmd_doctor(repo_root: Path, check_llm: bool = False) -> int:
         "docker_cli": docker_bin is not None,
         "docker_daemon": docker_daemon_ok,
         "config_file": (repo_root / "pr-sqa.toml").exists(),
+        "pre_push_hook": (repo_root / ".git" / "hooks" / "pre-push").exists(),
         "github_token": bool(os.getenv("GITHUB_TOKEN")),
     }
     for name, ok in checks.items():

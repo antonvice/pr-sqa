@@ -113,7 +113,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_SQA_LLM_PROVIDER: ${{ vars.PR_SQA_LLM_PROVIDER || 'mock' }}
-          PR_SQA_LLM_MODEL: ${{ vars.PR_SQA_LLM_MODEL || 'llama3.1:8b' }}
+          PR_SQA_LLM_MODEL: ${{ vars.PR_SQA_LLM_MODEL || 'hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M' }}
           PR_SQA_LLM_BASE_URL: ${{ vars.PR_SQA_LLM_BASE_URL || 'http://localhost:11434/v1' }}
           PR_SQA_LLM_API_KEY: ${{ secrets.PR_SQA_LLM_API_KEY }}
           PR_SQA_RUNNER_MODE: ${{ vars.PR_SQA_RUNNER_MODE || 'local' }}
@@ -122,6 +122,14 @@ jobs:
             --base "${{ github.event.pull_request.base.sha }}" \\
             --head "${{ github.event.pull_request.head.sha }}" \\
             --post-comment
+
+      - name: Upload PR SQA artifacts (report, generated tests, proposed edits)
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-sqa-artifacts
+          path: .pr-sqa/
+          if-no-files-found: ignore
 
       - name: Handle @pr-sqa reply comment
         if: github.event_name == 'issue_comment'
@@ -166,8 +174,14 @@ pr_sqa:
 """
 
 PRE_PUSH_HOOK = """#!/usr/bin/env sh
-# Installed by `pr-sqa init --with-hook`
+# Installed by `pr-sqa setup` / `pr-sqa init --with-hook`
 set -e
-echo "[pr-sqa] Running local ephemeral pre-push verification..."
-pr-sqa run --base HEAD~1 --head HEAD --ephemeral
+if [ -x "./pr-sqa" ]; then
+  exec ./pr-sqa hook-run "$1" "$2"
+fi
+if command -v pr-sqa >/dev/null 2>&1; then
+  exec pr-sqa hook-run "$1" "$2"
+fi
+echo "[pr-sqa] pr-sqa CLI not found on PATH; skipping pre-push hook."
+exit 0
 """

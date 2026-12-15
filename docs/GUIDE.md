@@ -35,24 +35,30 @@ Verify installation:
 pr-sqa --version
 ```
 
-### Step 2: Bootstrap Your Target Repository
+### Step 2: One-Command Setup (Pre-Push Hook + Post-Push PR CI + LLM Key)
 
-Run `pr-sqa init` inside the repository you want to protect (or pass `--repo`):
+Run `pr-sqa setup` inside the repository you want to protect:
 
 ```bash
 cd /path/to/your-project
-pr-sqa init
+
+# Local Unsloth Qwen + pre-push hook + GitHub PR workflow:
+pr-sqa setup --preset unsloth-qwen
+
+# Or cloud API (saves key privately inside gitignored .pr-sqa/env):
+pr-sqa setup --preset openai --api-key "sk-..."
 ```
 
-This creates and updates three things automatically:
-1. **`pr-sqa.toml`** — auto-detects common test runners (`pytest`, `unittest`, `npm test`, `go test ./...`) and writes default settings.
-2. **`.github/workflows/pr-sqa.yml`** — GitHub Actions workflow triggered on pull requests (`opened`, `synchronize`, `reopened`).
-3. **`.gitignore`** — appends `.pr-sqa/` so ephemeral generated tests never pollute `git status`.
+This sets up everything in one shot:
+1. **`pr-sqa.toml`** — auto-detects common test runners (`pytest`, `unittest`, `npm test`, `go test ./...`, `cargo test`) and configures the LLM preset.
+2. **`.git/hooks/pre-push`** — automatically verifies the exact commits being pushed (`remote_sha..local_sha` or branch merge-base), saves generated tests/patches to `.pr-sqa/`, and prints a summary (`pr-sqa view --tests --edits` to inspect everything created).
+3. **`.github/workflows/pr-sqa.yml`** — post-push GitHub Actions workflow triggered on Pull Requests (`opened`, `synchronize`, `reopened`) and `@pr-sqa` comments, posting the PR report comment and uploading `.pr-sqa/` artifacts.
+4. **`.gitignore`** — appends `.pr-sqa/` so generated tests, previews, and `.pr-sqa/env` API keys never get committed.
 
-Useful flags for `pr-sqa init`:
+Need custom init only? You can still run `pr-sqa init` directly:
 - `--ci github|gitlab|both|none`: choose GitHub Actions, GitLab CI (`.gitlab-ci.yml`), both, or skip CI files (`--no-ci` is an alias for `--ci none`).
-- `--with-hook`: install a local `.git/hooks/pre-push` hook running ephemeral PR SQA checks before pushing.
-- `--force`: overwrite existing `pr-sqa.toml` and workflow files.
+- `--with-hook`: install `.git/hooks/pre-push`.
+- `--force`: overwrite existing `pr-sqa.toml`, workflow, and hook files.
 
 ### Step 3: Verify Environment Readiness
 
@@ -156,6 +162,12 @@ pr-sqa check --mock
 pr-sqa use unsloth-qwen   # Local Unsloth Qwen2.5-Coder 7B via Ollama
 pr-sqa use openai         # Cloud OpenAI API (uses PR_SQA_LLM_API_KEY)
 pr-sqa use anthropic      # Cloud Anthropic API (uses PR_SQA_LLM_API_KEY)
+
+# Inspect the last pre-push / check report, generated tests, and proposed test patches:
+pr-sqa view --tests --edits
+
+# Apply verified test edits from the last run to your existing test files:
+pr-sqa apply-edits
 
 # Explicit diff range & JSON / SARIF export:
 pr-sqa run --base main --head HEAD --format json --output .pr-sqa/report.json

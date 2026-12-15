@@ -16,28 +16,30 @@ Imagine a careful robot QA helper that checks every code change before a senior 
 4. **Finally, it leaves one polite, non-blocking report:**
    - If tests pass and there are no real bugs/security leaks, it says **PASS**! Style and speed tips stay as friendly non-blocking notes so nobody gets stuck over nitpicks.
 
-## Dead-Simple Usage (Inside This Repo)
-
-No `pip install` or `PYTHONPATH` needed—just run `./pr-sqa`:
+## Dead-Simple Pre-Push + Post-Push Workflow
 
 ```bash
-# 1. Start local Unsloth Qwen (via Ollama)
-ollama pull hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M
-ollama serve
+# 1. One-command setup (config + pre-push hook + GitHub PR CI)
+./pr-sqa setup --preset unsloth-qwen
+# Or with a cloud API key right away (saved privately in .pr-sqa/env):
+# ./pr-sqa setup --preset openai --api-key "sk-..."
 
-# 2. Check your current changes (auto-detects dirty files, branch diff, or last commit!)
-./pr-sqa
+# 2. Whenever you push (`git push`), the pre-push hook runs automatically:
+#    - Checks the exact commits you're pushing
+#    - Generates targeted tests & verified patches for existing tests
+#    - Blocks only if tests fail or critical bugs/secrets are found
 
-# Or test the whole pipeline offline right now with no LLM running:
+# 3. View everything it created, commented, or proposed after push or check:
+./pr-sqa view --tests --edits
+./pr-sqa apply-edits          # apply verified patches to existing test files
+
+# 4. Run manually anytime before committing (or --mock offline):
 ./pr-sqa check --mock
-
-# Ask PR SQA a question about your changes:
 ./pr-sqa reply "explain the blast radius of my changes" --mock
-
-# Switch providers in 1 command whenever you're ready for cloud APIs:
-./pr-sqa use openai       # or: anthropic, unsloth-qwen, unsloth-qwen3, lmstudio-qwen, mock
-./pr-sqa doctor --check-llm
 ```
+
+**Post-Push on GitHub (PR Opened / Updated):**
+`.github/workflows/pr-sqa.yml` runs automatically when a Pull Request is opened or updated—executing the full verification suite, posting/updating one pragmatic PR comment (`<!-- pr-sqa-report -->`), uploading generated tests/patches as workflow artifacts, and replying when a tech lead mentions `@pr-sqa` on the PR.
 
 ## Why PR SQA Beats Text-Only PR Reviewers
 
@@ -63,7 +65,8 @@ pr-sqa/
 ├── pr-sqa.toml                    # Configuration (pre-configured for local Unsloth Qwen)
 ├── pyproject.toml                 # Package & CLI (`pr-sqa`)
 ├── src/pr_sqa/
-│   ├── cli.py                     # CLI: `check`, `run`, `use`, `init`, `reply`, `doctor`, `clean`
+│   ├── cli.py                     # CLI: `setup`, `check`, `view`, `apply-edits`, `run`, `reply`, `doctor`, `clean`
+│   ├── hooks.py                   # Pre-push hook range resolver, artifact viewer, patch applicator
 │   ├── config.py                  # TOML + env config loader
 │   ├── models.py                  # Typed stage contracts
 │   ├── templates.py               # Embedded GitHub/GitLab CI, TOML & pre-push hook templates

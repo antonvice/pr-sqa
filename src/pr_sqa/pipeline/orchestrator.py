@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -98,6 +100,7 @@ def run_pipeline(
         proposed_test_edits=synth_outcome.proposed_edits,
     )
 
+    _persist_last_report(repo_root, report)
     write_github_step_summary(report.markdown)
     if post_comment:
         publish_github_comment(report.markdown)
@@ -105,3 +108,16 @@ def run_pipeline(
             publish_github_inline_comments(report, ctx.diff)
 
     return report
+
+
+def _persist_last_report(repo_root: Path, report: PRReport) -> None:
+    try:
+        sqa_dir = repo_root / ".pr-sqa"
+        sqa_dir.mkdir(parents=True, exist_ok=True)
+        (sqa_dir / "last_report.md").write_text(report.markdown + "\n", encoding="utf-8")
+        (sqa_dir / "last_report.json").write_text(
+            json.dumps(dataclasses.asdict(report), indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass

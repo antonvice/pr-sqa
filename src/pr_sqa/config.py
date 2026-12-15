@@ -143,8 +143,48 @@ def _load_runner_config(runner_raw: dict) -> RunnerConfig:
     )
 
 
+def load_dotenv(repo_root: Path) -> None:
+    """Load key=value pairs from .pr-sqa/env and .env into os.environ (without overwriting)."""
+    for rel in (".pr-sqa/env", ".env"):
+        env_file = repo_root / rel
+        if not env_file.is_file():
+            continue
+        for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            if key.startswith("export "):
+                key = key[7:].strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+def save_env_key(repo_root: Path, key: str, value: str, filename: str = ".pr-sqa/env") -> Path:
+    """Persist an API key locally inside gitignored .pr-sqa/env (0600 permissions)."""
+    target = repo_root / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if target.exists():
+        lines = [
+            ln
+            for ln in target.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if not ln.strip().startswith(f"{key}=")
+        ]
+    lines.append(f"{key}={value}")
+    target.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    try:
+        target.chmod(0o600)
+    except OSError:
+        pass
+    return target
+
+
 def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig:
-    """Load configuration from TOML file (if present) and apply env overrides."""
+    """Load .env/.pr-sqa/env, then TOML config, then apply env overrides."""
+    load_dotenv(repo_root)
     target = config_path or (repo_root / "pr-sqa.toml")
     raw: dict = tomllib.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
     ctx_raw = raw.get("context", {})
