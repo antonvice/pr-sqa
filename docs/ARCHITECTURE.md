@@ -11,9 +11,9 @@ Most of the pipeline is **pure deterministic code (no AI)**:
 - Affected-tests-first fast-path, parallel/fail-fast execution, auto-built Docker isolation (`--network=none`, CPU/RAM/timeout bounds), stdlib `trace` diff-line coverage (`pr_sqa.pipeline.coverage_tracker`), and benchmark baseline comparison (`pr_sqa.pipeline.runner`)
 - Non-blocking verdict enforcement, SARIF 2.1.0 export, optional inline diff review annotations, idempotent GitHub PR comment upserts (`pr_sqa.pipeline.reporter`), and interactive `@pr-sqa` PR replies (`pr_sqa.pipeline.responder`)
 
-**AI is isolated behind `pr_sqa.llm.provider.LLMProvider`** and runs **in parallel** for exactly two tasks:
-1. Token-budgeted diff + blast-radius + static-context analysis (`analyzer.py`).
-2. Converting the diff + impacted symbols/signatures into targeted unit/integration tests and micro-benchmarks, with optional 1-shot setup/import repair (`test_synth.py`).
+**AI is isolated behind `pr_sqa.llm.provider.LLMProvider`** with bounded read-only repo tools (`pr_sqa.llm.tools.RepoToolchain`) and runs **in parallel** for exactly two tasks:
+1. Rubric-scored diff + whole-call-graph + caller/test reference + static-context analysis (`analyzer.py`).
+2. Feature/bugfix test planning (`suggested_tests`), diff-to-test/benchmark synthesis, and shadow-verified existing-test patches (`test_edits`), with optional 1-shot setup/import repair (`test_synth.py`).
 
 ## 5-Stage Pipeline
 

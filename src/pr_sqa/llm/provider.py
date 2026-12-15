@@ -76,7 +76,18 @@ class MockLLMProvider:
 
         if "synthesize_tests" in system_prompt:
             changed = payload.get("changed_files", [])
+            intent = payload.get("pr_intent", "mixed")
             scope = ", ".join(changed[:3]) if changed else "diff"
+            affected = payload.get("affected_test_files", [])
+            suggestions = [
+                {
+                    "scenario": f"Verify boundary & error behavior for {scope}",
+                    "target_file": affected[0] if affected else "tests/test_generated_smoke.py",
+                    "priority": "high",
+                    "kind": "regression_test" if intent == "bugfix" else "unit_test",
+                    "rationale": f"Suggested for `{intent}` PR touching {scope}.",
+                }
+            ]
             return {
                 "tests": [
                     {
@@ -92,19 +103,34 @@ class MockLLMProvider:
                     }
                 ],
                 "benchmarks": [],
+                "suggested_tests": suggestions,
+                "test_edits": [],
             }
 
         changed_files = payload.get("changed_files", [])
         first_file = changed_files[0].get("path", "(general)") if changed_files else "(general)"
+        intent = payload.get("pr_intent_hint", "mixed")
+        impacted = payload.get("call_graph_impact", {}).get("impacted_files", [])
         return {
+            "pr_intent": intent,
+            "call_graph_impact_summary": f"Checked {len(impacted)} impacted file(s) across call graph (mock mode).",
+            "rubric_scores": {
+                "correctness": "pass",
+                "call_graph_safety": "pass",
+                "security": "pass",
+                "test_adequacy": "pass",
+                "conciseness": "warn",
+            },
             "valid": True,
             "summary": "Diff is scoped and passes baseline validity checks (mock provider).",
             "findings": [
                 {
                     "category": "conciseness",
                     "severity": "advisory",
+                    "confidence": "medium",
                     "file_path": first_file,
                     "summary": "Mock mode active",
+                    "evidence": "LLM provider set to mock",
                     "explanation": "Configure [llm] provider = 'openai_compat', 'ollama', or 'anthropic' in pr-sqa.toml for real diff analysis.",
                     "suggestion": "Run `./pr-sqa use unsloth-qwen` for local Qwen or `./pr-sqa use openai` for cloud APIs.",
                 }

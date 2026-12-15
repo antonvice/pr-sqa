@@ -37,6 +37,8 @@ class CallGraphImpact:
     impacted_files: list[str] = field(default_factory=list)
     impacted_signatures: dict[str, str] = field(default_factory=dict)
     affected_test_files: list[str] = field(default_factory=list)
+    caller_excerpts: dict[str, str] = field(default_factory=dict)
+    existing_test_excerpts: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -50,6 +52,8 @@ class Finding:
     line: int | None = None
     source: Literal["ai", "static"] = "ai"
     rule_id: str = ""
+    confidence: Literal["high", "medium", "low"] = "high"
+    evidence: str = ""
 
 
 @dataclass(slots=True)
@@ -71,6 +75,7 @@ class ContextBundle:
     telemetry_summary: dict[str, str] = field(default_factory=dict)
     static_findings: list[Finding] = field(default_factory=list)
     risk: RiskAssessment | None = None
+    pr_intent: str = "mixed"
 
 
 @dataclass(slots=True)
@@ -78,6 +83,9 @@ class AnalysisResult:
     valid: bool
     summary: str
     findings: list[Finding] = field(default_factory=list)
+    pr_intent: str = "mixed"
+    call_graph_impact_summary: str = ""
+    rubric_scores: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -87,6 +95,26 @@ class GeneratedArtifact:
     persistence: Literal["ephemeral", "permanent"]
     content: str
     rationale: str
+
+
+@dataclass(slots=True)
+class SuggestedTest:
+    scenario: str
+    target_file: str
+    priority: Literal["high", "medium"]
+    kind: Literal["unit_test", "integration_test", "regression_test"]
+    rationale: str
+
+
+@dataclass(slots=True)
+class ProposedTestEdit:
+    target_file: str
+    mode: Literal["append_to_file", "replace_snippet"]
+    rationale: str
+    unified_diff: str
+    applied: bool = False
+    verified: bool | None = None
+    patched_preview_path: str = ""
 
 
 @dataclass(slots=True)
@@ -143,3 +171,5 @@ class PRReport:
     risk: RiskAssessment | None = None
     sarif: dict = field(default_factory=dict)
     telemetry: PipelineTelemetry | None = None
+    suggested_tests: list[SuggestedTest] = field(default_factory=list)
+    proposed_test_edits: list[ProposedTestEdit] = field(default_factory=list)

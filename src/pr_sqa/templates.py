@@ -11,6 +11,7 @@ base_url = "http://localhost:11434/v1"
 temperature = 0.1
 timeout_seconds = 180
 max_retries = 1
+max_tool_steps = 3
 # fallback_provider = "ollama"
 # fallback_model = "llama3.1:8b"
 # fallback_base_url = "http://localhost:11434/v1"
@@ -19,7 +20,7 @@ max_retries = 1
 # Deterministic context gathering (pure code, no AI)
 include_call_graph = true
 call_graph_cache = true
-call_graph_max_depth = 3
+call_graph_max_depth = 6
 git_history_commits = 10
 docs_paths = ["README.md", "docs"]
 telemetry_hooks = []
@@ -31,6 +32,8 @@ token_budget_chars = 24000
 synthesize_tests = true
 synthesize_benchmarks = true
 repair_broken_synthesized = true
+apply_test_edits = false
+verify_proposed_edits = true
 # "auto" decides ephemeral vs permanent based on PR complexity threshold
 persistence_mode = "auto"
 complexity_threshold_lines = 80

@@ -48,6 +48,7 @@ def collect_context(
         return index.analyze_impact(
             changed_files=[f.path for f in diff.files],
             max_depth=cfg.call_graph_max_depth,
+            repo_root=repo_root,
         )
 
     def _get_static() -> list:
@@ -80,6 +81,7 @@ def collect_context(
         static_findings = static_future.result()
 
     risk = assess_pr_risk(diff, call_graph, static_findings, dependency_changes=dependency_changes)
+    pr_intent = infer_pr_intent(diff, recent_commits)
 
     return ContextBundle(
         diff=diff,
@@ -92,7 +94,26 @@ def collect_context(
         telemetry_summary=telemetry_summary,
         static_findings=static_findings,
         risk=risk,
+        pr_intent=pr_intent,
     )
+
+
+def infer_pr_intent(diff: DiffBundle, recent_commits: list[str]) -> str:
+    """Deterministically infer whether the PR is a feature, bugfix, refactor, or mixed."""
+    if not diff.files:
+        return "mixed"
+    has_added_files = any(f.status == "added" for f in diff.files)
+    added = sum(f.added_lines for f in diff.files)
+    removed = sum(f.removed_lines for f in diff.files)
+    head_msg = recent_commits[0].lower() if recent_commits else ""
+
+    if any(tok in head_msg for tok in ("fix", "bug", "hotfix", "patch", "regression")):
+        return "bugfix"
+    if has_added_files or (added >= 20 and added > removed * 2):
+        return "feature"
+    if removed > 0 and abs(added - removed) <= max(10, int(added * 0.35)):
+        return "refactor"
+    return "mixed"
 
 
 def _read_recent_commits(repo_root: Path, limit: int) -> list[str]:

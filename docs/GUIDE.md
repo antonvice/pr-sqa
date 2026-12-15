@@ -210,7 +210,7 @@ When a developer opens or updates a Pull Request:
 
 - **`PASS`**: All test suites passed, no critical correctness or security flaws were found. **Style, conciseness, and optimization comments never fail a working PR** — they appear under *Non-Blocking Suggestions* so the team stays fast without chasing perfection.
 - **`CHANGES_REQUESTED`**: A test suite failed (with collapsible failure output attached) or a blocking correctness/security issue was flagged.
-- **Tech Lead Decision & Interactive `@pr-sqa` Commands**: Review the report summary, merge directly on `PASS`, or comment directly on the PR:
+- **Feature Test Suggestions & Existing-Test Patches**: On new features, PR SQA suggests missing edge-case tests; on bugfixes, it checks existing tests touching the changed symbols, proposes surgical patches, shadow-verifies them in an isolated copy, and applies them automatically only if `--apply-test-edits` (or `apply_test_edits = true`) is set.
   - `@pr-sqa rerun` — re-runs the full verification pipeline and updates the report.
   - `@pr-sqa add-test <scenario>` — synthesizes and executes a new targeted test for the requested edge case.
   - `@pr-sqa <question>` — asks PR SQA to explain a diff, blast radius, or finding using full call-graph context.

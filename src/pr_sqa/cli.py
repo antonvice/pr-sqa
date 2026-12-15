@@ -74,6 +74,11 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mode", choices=["local", "docker"], default=None, help="Override runner mode.")
     p.add_argument("--fail-fast", action="store_true", help="Abort remaining suites on first failure.")
     p.add_argument("--parallel-suites", action="store_true", help="Run test suites concurrently.")
+    p.add_argument(
+        "--apply-test-edits",
+        action="store_true",
+        help="Apply validated AI test updates directly to existing test files.",
+    )
     p.add_argument("--format", choices=["markdown", "json", "sarif"], default="markdown", help="Output format.")
     p.add_argument("--output", default=None, help="Optional file path to write report.")
 
@@ -266,6 +271,8 @@ def _cmd_run(args: argparse.Namespace, is_check: bool = False) -> int:
         cfg.runner.fail_fast = True
     if args.parallel_suites:
         cfg.runner.parallel_suites = True
+    if args.apply_test_edits:
+        cfg.tests.apply_test_edits = True
 
     if is_check and (args.base is None or args.head is None):
         auto_base, auto_head = _auto_detect_refs(repo_root)
@@ -317,7 +324,7 @@ def _cmd_clean(repo_root: Path, remove_all: bool = False) -> int:
         print(f"Removed {sqa_dir}")
         return 0
 
-    for rel in ("generated_tests", "cov_probe.py", "coverage_hits.json", "last_report.md"):
+    for rel in ("generated_tests", "proposed_edits", "cov_probe.py", "coverage_hits.json", "last_report.md"):
         target = sqa_dir / rel
         if target.is_dir():
             shutil.rmtree(target, ignore_errors=True)

@@ -93,6 +93,7 @@ class CallGraphIndex:
         self.callers: dict[str, set[str]] = defaultdict(set)
         self.symbol_files: dict[str, str] = {}
         self.symbol_signatures: dict[str, str] = {}
+        self.symbol_spans: dict[str, list[int]] = {}
         self.file_imports: dict[str, set[str]] = defaultdict(set)
         self.all_files: set[str] = set()
 
@@ -103,7 +104,7 @@ class CallGraphIndex:
         use_cache: bool = True,
     ) -> None:
         ignored = ignore_dirs or _DEFAULT_IGNORED_DIRS
-        cache_path = repo_root / ".pr-sqa" / "cache" / "callgraph_v3.json"
+        cache_path = repo_root / ".pr-sqa" / "cache" / "callgraph_v4.json"
         old_cache = self._load_cache(cache_path) if use_cache else {}
         new_cache: dict[str, dict] = {}
 
@@ -153,6 +154,7 @@ class CallGraphIndex:
                 "sig": sig_key,
                 "calls": {k: sorted(v) for k, v in visitor.calls.items()},
                 "signatures": visitor.signatures,
+                "spans": visitor.spans,
                 "imports": sorted(visitor.imported_modules),
             }
 
@@ -200,9 +202,43 @@ class CallGraphIndex:
                 self.callers[target].add(fq_name)
         for fq_name, signature in entry.get("signatures", {}).items():
             self.symbol_signatures[fq_name] = signature
+        for fq_name, span in entry.get("spans", {}).items():
+            self.symbol_spans[fq_name] = span
 
-    def analyze_impact(self, changed_files: list[str], max_depth: int = 3) -> CallGraphImpact:
-        """Traverse callers/callees from changed files and identify affected test files."""
+    def get_symbol_source(self, repo_root: Path, symbol_or_fq: str, max_lines: int = 60) -> str:
+        """Return numbered source lines for a symbol from disk."""
+        target_fq = symbol_or_fq
+        if target_fq not in self.symbol_files:
+            matches = [
+                fq
+                for fq in self.symbol_files
+                if fq.endswith(f"::{symbol_or_fq}") or fq.split(".")[-1] == symbol_or_fq
+            ]
+            if not matches:
+                return ""
+            target_fq = sorted(matches)[0]
+
+        rel_path = self.symbol_files.get(target_fq, "")
+        file_path = repo_root / rel_path
+        if not rel_path or not file_path.is_file():
+            return ""
+
+        lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        span = self.symbol_spans.get(target_fq)
+        if span and len(span) == 2:
+            start = max(1, span[0])
+            end = min(len(lines), span[1], start + max_lines - 1)
+        else:
+            start, end = 1, min(len(lines), max_lines)
+        return "\n".join(f"{ln} | {lines[ln - 1]}" for ln in range(start, end + 1))
+
+    def analyze_impact(
+        self,
+        changed_files: list[str],
+        max_depth: int = 6,
+        repo_root: Path | None = None,
+    ) -> CallGraphImpact:
+        """Traverse full call graph from changed files and extract caller/test code references."""
         changed_set = set(changed_files)
         seed_symbols = [
             sym for sym, path in self.symbol_files.items() if path in changed_set
@@ -213,12 +249,21 @@ class CallGraphIndex:
 
         impacted_files: set[str] = set(changed_files)
         impacted_signatures: dict[str, str] = {}
+        downstream_syms: list[str] = []
 
         for sym in seed_symbols:
             if sym in self.symbol_signatures:
                 impacted_signatures[sym] = self.symbol_signatures[sym]
 
-        for neighbors in list(downstream.values()) + list(upstream.values()):
+        for neighbors in downstream.values():
+            for sym in neighbors:
+                downstream_syms.append(sym)
+                if sym in self.symbol_files:
+                    impacted_files.add(self.symbol_files[sym])
+                if sym in self.symbol_signatures:
+                    impacted_signatures[sym] = self.symbol_signatures[sym]
+
+        for neighbors in upstream.values():
             for sym in neighbors:
                 if sym in self.symbol_files:
                     impacted_files.add(self.symbol_files[sym])
@@ -227,6 +272,25 @@ class CallGraphIndex:
 
         affected_tests = _discover_affected_tests(impacted_files, self.all_files)
 
+        caller_excerpts: dict[str, str] = {}
+        existing_test_excerpts: dict[str, str] = {}
+        if repo_root is not None:
+            for sym in sorted(set(downstream_syms)):
+                src_file = self.symbol_files.get(sym, "")
+                if src_file and src_file not in changed_set and not _is_test_file(src_file):
+                    snippet = self.get_symbol_source(repo_root, sym, max_lines=30)
+                    if snippet:
+                        caller_excerpts[sym] = snippet
+                if len(caller_excerpts) >= 3:
+                    break
+
+            for test_path in affected_tests[:3]:
+                tfile = repo_root / test_path
+                if tfile.is_file():
+                    existing_test_excerpts[test_path] = tfile.read_text(
+                        encoding="utf-8", errors="ignore"
+                    )[:1200]
+
         return CallGraphImpact(
             seed_symbols=sorted(seed_symbols),
             downstream_callers={k: sorted(v) for k, v in downstream.items()},
@@ -234,6 +298,8 @@ class CallGraphIndex:
             impacted_files=sorted(impacted_files),
             impacted_signatures=dict(sorted(impacted_signatures.items())[:40]),
             affected_test_files=affected_tests,
+            caller_excerpts=caller_excerpts,
+            existing_test_excerpts=existing_test_excerpts,
         )
 
     def _should_skip_noisy_edge(
@@ -342,6 +408,7 @@ class _PythonSymbolVisitor(ast.NodeVisitor):
         self.scope_stack: list[str] = []
         self.calls: dict[str, set[str]] = defaultdict(set)
         self.signatures: dict[str, str] = {}
+        self.spans: dict[str, list[int]] = {}
         self.imported_modules: set[str] = set()
 
     def _current_fq(self) -> str:
@@ -353,6 +420,7 @@ class _PythonSymbolVisitor(ast.NodeVisitor):
         fq = self._current_fq()
         self.calls.setdefault(fq, set())
         self.signatures[fq] = f"class {node.name}"
+        self.spans[fq] = [node.lineno, getattr(node, "end_lineno", node.lineno) or node.lineno]
         self.generic_visit(node)
         self.scope_stack.pop()
 
@@ -369,6 +437,7 @@ class _PythonSymbolVisitor(ast.NodeVisitor):
         args = [a.arg for a in node.args.args]
         prefix = "async def" if is_async else "def"
         self.signatures[fq] = f"{prefix} {node.name}({', '.join(args)})"
+        self.spans[fq] = [node.lineno, getattr(node, "end_lineno", node.lineno) or node.lineno]
         self.generic_visit(node)
         self.scope_stack.pop()
 

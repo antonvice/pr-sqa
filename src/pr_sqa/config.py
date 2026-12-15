@@ -29,6 +29,7 @@ class LLMConfig:
     temperature: float = 0.1
     timeout_seconds: int = 180
     max_retries: int = 1
+    max_tool_steps: int = 3
     fallback_provider: str = ""
     fallback_model: str = ""
     fallback_base_url: str = ""
@@ -39,7 +40,7 @@ class LLMConfig:
 class ContextConfig:
     include_call_graph: bool = True
     call_graph_cache: bool = True
-    call_graph_max_depth: int = 3
+    call_graph_max_depth: int = 6
     git_history_commits: int = 10
     docs_paths: list[str] = field(default_factory=lambda: ["README.md", "docs"])
     telemetry_hooks: list[str] = field(default_factory=list)
@@ -53,6 +54,8 @@ class TestsConfig:
     synthesize_tests: bool = True
     synthesize_benchmarks: bool = True
     repair_broken_synthesized: bool = True
+    apply_test_edits: bool = False
+    verify_proposed_edits: bool = True
     persistence_mode: str = "auto"
     complexity_threshold_lines: int = 80
     ephemeral_dir: str = ".pr-sqa/generated_tests"
@@ -98,20 +101,8 @@ class PRSqaConfig:
     review: ReviewConfig = field(default_factory=ReviewConfig)
 
 
-def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig:
-    """Load configuration from TOML file (if present) and apply env overrides."""
-    target = config_path or (repo_root / "pr-sqa.toml")
-    raw: dict = {}
-    if target.exists():
-        raw = tomllib.loads(target.read_text(encoding="utf-8"))
-
-    llm_raw = raw.get("llm", {})
-    ctx_raw = raw.get("context", {})
-    tests_raw = raw.get("tests", {})
-    runner_raw = raw.get("runner", {})
-    review_raw = raw.get("review", {})
-
-    llm = LLMConfig(
+def _load_llm_config(llm_raw: dict) -> LLMConfig:
+    return LLMConfig(
         provider=os.getenv("PR_SQA_LLM_PROVIDER") or llm_raw.get("provider", "mock"),
         model=os.getenv("PR_SQA_LLM_MODEL") or llm_raw.get("model", "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"),
         base_url=os.getenv("PR_SQA_LLM_BASE_URL") or llm_raw.get("base_url", "http://localhost:11434/v1"),
@@ -119,35 +110,16 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         temperature=float(llm_raw.get("temperature", 0.1)),
         timeout_seconds=int(llm_raw.get("timeout_seconds", 180)),
         max_retries=int(llm_raw.get("max_retries", 1)),
+        max_tool_steps=int(llm_raw.get("max_tool_steps", 3)),
         fallback_provider=os.getenv("PR_SQA_LLM_FALLBACK_PROVIDER") or llm_raw.get("fallback_provider", ""),
         fallback_model=os.getenv("PR_SQA_LLM_FALLBACK_MODEL") or llm_raw.get("fallback_model", ""),
         fallback_base_url=os.getenv("PR_SQA_LLM_FALLBACK_BASE_URL") or llm_raw.get("fallback_base_url", ""),
         fallback_api_key=os.getenv("PR_SQA_LLM_FALLBACK_API_KEY") or llm_raw.get("fallback_api_key", ""),
     )
 
-    context = ContextConfig(
-        include_call_graph=bool(ctx_raw.get("include_call_graph", True)),
-        call_graph_cache=bool(ctx_raw.get("call_graph_cache", True)),
-        call_graph_max_depth=int(ctx_raw.get("call_graph_max_depth", 3)),
-        git_history_commits=int(ctx_raw.get("git_history_commits", 10)),
-        docs_paths=list(ctx_raw.get("docs_paths", ["README.md", "docs"])),
-        telemetry_hooks=list(ctx_raw.get("telemetry_hooks", [])),
-        ignore_paths=list(ctx_raw.get("ignore_paths", DEFAULT_IGNORE_PATHS)),
-        enable_static_checks=bool(ctx_raw.get("enable_static_checks", True)),
-        token_budget_chars=int(ctx_raw.get("token_budget_chars", 24000)),
-    )
 
-    tests = TestsConfig(
-        synthesize_tests=bool(tests_raw.get("synthesize_tests", True)),
-        synthesize_benchmarks=bool(tests_raw.get("synthesize_benchmarks", True)),
-        repair_broken_synthesized=bool(tests_raw.get("repair_broken_synthesized", True)),
-        persistence_mode=str(tests_raw.get("persistence_mode", "auto")),
-        complexity_threshold_lines=int(tests_raw.get("complexity_threshold_lines", 80)),
-        ephemeral_dir=str(tests_raw.get("ephemeral_dir", ".pr-sqa/generated_tests")),
-        permanent_dir=str(tests_raw.get("permanent_dir", "tests/generated")),
-    )
-
-    runner = RunnerConfig(
+def _load_runner_config(runner_raw: dict) -> RunnerConfig:
+    return RunnerConfig(
         mode=os.getenv("PR_SQA_RUNNER_MODE") or str(runner_raw.get("mode", "local")),
         docker_image=str(runner_raw.get("docker_image", "pr-sqa-runner:latest")),
         dockerfile=str(runner_raw.get("dockerfile", "docker/Dockerfile.runner")),
@@ -170,6 +142,39 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         benchmark_regression_pct=float(runner_raw.get("benchmark_regression_pct", 35.0)),
     )
 
+
+def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig:
+    """Load configuration from TOML file (if present) and apply env overrides."""
+    target = config_path or (repo_root / "pr-sqa.toml")
+    raw: dict = tomllib.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+    ctx_raw = raw.get("context", {})
+    tests_raw = raw.get("tests", {})
+    review_raw = raw.get("review", {})
+
+    context = ContextConfig(
+        include_call_graph=bool(ctx_raw.get("include_call_graph", True)),
+        call_graph_cache=bool(ctx_raw.get("call_graph_cache", True)),
+        call_graph_max_depth=int(ctx_raw.get("call_graph_max_depth", 6)),
+        git_history_commits=int(ctx_raw.get("git_history_commits", 10)),
+        docs_paths=list(ctx_raw.get("docs_paths", ["README.md", "docs"])),
+        telemetry_hooks=list(ctx_raw.get("telemetry_hooks", [])),
+        ignore_paths=list(ctx_raw.get("ignore_paths", DEFAULT_IGNORE_PATHS)),
+        enable_static_checks=bool(ctx_raw.get("enable_static_checks", True)),
+        token_budget_chars=int(ctx_raw.get("token_budget_chars", 24000)),
+    )
+
+    tests = TestsConfig(
+        synthesize_tests=bool(tests_raw.get("synthesize_tests", True)),
+        synthesize_benchmarks=bool(tests_raw.get("synthesize_benchmarks", True)),
+        repair_broken_synthesized=bool(tests_raw.get("repair_broken_synthesized", True)),
+        apply_test_edits=bool(tests_raw.get("apply_test_edits", False)),
+        verify_proposed_edits=bool(tests_raw.get("verify_proposed_edits", True)),
+        persistence_mode=str(tests_raw.get("persistence_mode", "auto")),
+        complexity_threshold_lines=int(tests_raw.get("complexity_threshold_lines", 80)),
+        ephemeral_dir=str(tests_raw.get("ephemeral_dir", ".pr-sqa/generated_tests")),
+        permanent_dir=str(tests_raw.get("permanent_dir", "tests/generated")),
+    )
+
     review = ReviewConfig(
         block_on_test_failure=bool(review_raw.get("block_on_test_failure", True)),
         block_on_security_critical=bool(review_raw.get("block_on_security_critical", True)),
@@ -179,4 +184,10 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         custom_instructions=str(review_raw.get("custom_instructions", "")),
     )
 
-    return PRSqaConfig(llm=llm, context=context, tests=tests, runner=runner, review=review)
+    return PRSqaConfig(
+        llm=_load_llm_config(raw.get("llm", {})),
+        context=context,
+        tests=tests,
+        runner=_load_runner_config(raw.get("runner", {})),
+        review=review,
+    )

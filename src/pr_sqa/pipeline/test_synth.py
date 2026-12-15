@@ -1,28 +1,49 @@
-"""Stage 3a: AI transforms diff + call-graph context into concrete tests & benchmarks."""
+"""Stage 3a: AI test planner, diff-to-test synthesizer, and existing-test edit engine."""
 
 from __future__ import annotations
 
 import ast
+import difflib
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
 from pr_sqa.config import TestsConfig
 from pr_sqa.llm.provider import LLMProvider
-from pr_sqa.models import ContextBundle, GeneratedArtifact, SuiteRunResult
+from pr_sqa.llm.tools import RepoToolchain, run_json_tool_loop
+from pr_sqa.models import (
+    ContextBundle,
+    GeneratedArtifact,
+    ProposedTestEdit,
+    SuggestedTest,
+    SuiteRunResult,
+)
 
 _SAFE_STEM_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _SYSTEM_PROMPT = """task: synthesize_tests
-You convert a git diff and its call-graph context into concrete Python unittest cases and optional micro-benchmarks.
-Use the provided `changed_file_excerpts` and `import_root_hint` so imports and signatures match the real code.
+You are a senior SQA engineer designing tests for a pull request.
+Use `pr_intent`, `changed_file_excerpts`, `caller_excerpts`, `existing_test_excerpts`, and `call_graph`
+(plus read-only repo tools if needed) to plan and generate tests:
+- For NEW FEATURES (`feature`): create targeted unit/integration tests for new behavior & caller flows,
+  and list additional edge-case scenarios in `suggested_tests`.
+- For BUGFIXES or BEHAVIOR UPDATES (`bugfix`/`refactor`): inspect `existing_test_excerpts` touching the changed
+  symbols; propose surgical `test_edits` to update outdated assertions or append regression test methods to
+  the existing test file(s), and verify downstream callers across the call graph.
+
 Return strict JSON only:
 {
   "tests": [
     {
       "filename": "test_feature_x.py",
       "kind": "unit_test" | "integration_test",
-      "rationale": "why this test verifies the diff",
+      "rationale": "why this test verifies the diff or affected caller",
       "content": "import unittest\\n\\nclass TestFeatureX(unittest.TestCase):\\n    def test_behavior(self):\\n        self.assertTrue(True)\\n"
     }
   ],
@@ -32,6 +53,24 @@ Return strict JSON only:
       "kind": "benchmark",
       "rationale": "what performance regression this checks",
       "content": "valid runnable python script"
+    }
+  ],
+  "suggested_tests": [
+    {
+      "scenario": "what edge case or caller flow to test",
+      "target_file": "tests/test_target.py",
+      "priority": "high" | "medium",
+      "kind": "unit_test" | "integration_test" | "regression_test",
+      "rationale": "why this scenario matters given the diff and call graph"
+    }
+  ],
+  "test_edits": [
+    {
+      "target_file": "tests/test_existing.py",
+      "mode": "append_to_file" | "replace_snippet",
+      "search": "exact existing snippet when mode=replace_snippet, else empty",
+      "replacement": "valid python test function/method or replacement snippet",
+      "rationale": "why this existing test needs updating or a regression test"
     }
   ]
 }
@@ -44,6 +83,13 @@ Return strict JSON:
   "content": "valid runnable python unittest code"
 }
 """
+
+
+@dataclass(slots=True)
+class TestSynthesisOutcome:
+    artifacts: list[GeneratedArtifact] = field(default_factory=list)
+    suggested_tests: list[SuggestedTest] = field(default_factory=list)
+    proposed_edits: list[ProposedTestEdit] = field(default_factory=list)
 
 
 def choose_persistence(ctx: ContextBundle, cfg: TestsConfig) -> Literal["ephemeral", "permanent"]:
@@ -61,9 +107,8 @@ def _sanitize_python_filename(raw_name: str, kind: str) -> str:
     if kind == "benchmark":
         if not safe_stem.startswith("bench_"):
             safe_stem = f"bench_{safe_stem}"
-    else:
-        if not safe_stem.startswith("test_"):
-            safe_stem = f"test_{safe_stem}"
+    elif not safe_stem.startswith("test_"):
+        safe_stem = f"test_{safe_stem}"
     return f"{safe_stem}.py"
 
 
@@ -103,60 +148,216 @@ def _collect_file_excerpts(repo_root: Path, ctx: ContextBundle, max_files: int =
     return excerpts
 
 
-def synthesize_tests(
+def _is_safe_existing_test(repo_root: Path, rel_path: str) -> Path | None:
+    if not rel_path or Path(rel_path).is_absolute():
+        return None
+    target = (repo_root / rel_path).resolve()
+    try:
+        target.relative_to(repo_root.resolve())
+    except ValueError:
+        return None
+    if not target.is_file():
+        return None
+    name = target.name
+    if not (name.startswith("test_") or name.endswith("_test.py") or "/tests/" in f"/{rel_path}"):
+        return None
+    return target
+
+
+def _verify_edited_test_in_shadow(repo_root: Path, rel_target: str, updated_text: str) -> bool | None:
+    """Safely run the edited Python unittest file inside an isolated shadow tree."""
+    if not rel_target.endswith(".py"):
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp)
+            top_rel = Path(rel_target).parts[0]
+            for entry in repo_root.iterdir():
+                if entry.name in {".git", ".pr-sqa", top_rel}:
+                    continue
+                os.symlink(entry, shadow / entry.name)
+
+            if (repo_root / top_rel).is_dir():
+                shutil.copytree(repo_root / top_rel, shadow / top_rel, dirs_exist_ok=True)
+            dest = shadow / rel_target
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(updated_text, encoding="utf-8")
+
+            env = os.environ.copy()
+            pp_parts = [str(shadow)]
+            if (shadow / "src").is_dir():
+                pp_parts.insert(0, str(shadow / "src"))
+            env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+
+            proc = subprocess.run(
+                [sys.executable, "-m", "unittest", rel_target],
+                cwd=str(shadow),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            return proc.returncode == 0
+    except Exception:
+        return None
+
+
+def _process_test_edits(
+    repo_root: Path,
+    raw_edits: list,
+    cfg: TestsConfig,
+) -> list[ProposedTestEdit]:
+    proposed: list[ProposedTestEdit] = []
+    preview_dir = repo_root / ".pr-sqa" / "proposed_edits"
+
+    for item in raw_edits:
+        if not isinstance(item, dict):
+            continue
+        rel_target = str(item.get("target_file", "")).strip()
+        target = _is_safe_existing_test(repo_root, rel_target)
+        if target is None:
+            continue
+
+        mode = str(item.get("mode", "append_to_file"))
+        replacement = str(item.get("replacement", "")).rstrip()
+        if not replacement:
+            continue
+
+        original = target.read_text(encoding="utf-8", errors="ignore")
+        if mode == "replace_snippet":
+            search = str(item.get("search", ""))
+            if not search or search not in original:
+                continue
+            updated = original.replace(search, replacement, 1)
+        else:
+            mode = "append_to_file"
+            sep = "\n\n" if original.strip() else ""
+            updated = original.rstrip() + sep + replacement + "\n"
+
+        try:
+            tree = ast.parse(updated)
+        except SyntaxError:
+            continue
+        if not _contains_test_case(tree):
+            continue
+
+        diff_lines = list(
+            difflib.unified_diff(
+                original.splitlines(),
+                updated.splitlines(),
+                fromfile=f"a/{rel_target}",
+                tofile=f"b/{rel_target}",
+                lineterm="",
+            )
+        )
+        if not diff_lines:
+            continue
+
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        preview_file = preview_dir / Path(rel_target).name
+        preview_file.write_text(updated, encoding="utf-8")
+
+        verified = _verify_edited_test_in_shadow(repo_root, rel_target, updated) if cfg.verify_proposed_edits else None
+        applied = False
+        if cfg.apply_test_edits and verified is not False:
+            target.write_text(updated, encoding="utf-8")
+            applied = True
+
+        proposed.append(
+            ProposedTestEdit(
+                target_file=rel_target,
+                mode=mode,  # type: ignore[arg-type]
+                rationale=str(item.get("rationale", "")),
+                unified_diff="\n".join(diff_lines),
+                applied=applied,
+                verified=verified,
+                patched_preview_path=preview_file.relative_to(repo_root).as_posix(),
+            )
+        )
+    return proposed
+
+
+def _parse_suggestions(raw_suggestions: list) -> list[SuggestedTest]:
+    suggestions: list[SuggestedTest] = []
+    for item in raw_suggestions:
+        if not isinstance(item, dict) or not item.get("scenario"):
+            continue
+        prio = str(item.get("priority", "medium")).lower()
+        kind = str(item.get("kind", "unit_test")).lower()
+        suggestions.append(
+            SuggestedTest(
+                scenario=str(item["scenario"]),
+                target_file=str(item.get("target_file", "tests/test_pr.py")),
+                priority="high" if prio == "high" else "medium",
+                kind=kind if kind in {"unit_test", "integration_test", "regression_test"} else "unit_test",  # type: ignore[arg-type]
+                rationale=str(item.get("rationale", "")),
+            )
+        )
+    return suggestions
+
+
+def _build_synth_payload_dict(
     repo_root: Path,
     ctx: ContextBundle,
-    llm: LLMProvider,
     cfg: TestsConfig,
-) -> list[GeneratedArtifact]:
-    """Generate, AST-validate, and materialize targeted test/benchmark files."""
-    if not cfg.synthesize_tests or not ctx.diff.files:
-        return []
-
-    persistence = choose_persistence(ctx, cfg)
-    target_dir = repo_root / (cfg.permanent_dir if persistence == "permanent" else cfg.ephemeral_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    # Ensure unittest discover traverses nested permanent test subpackages (e.g. tests/generated)
-    if persistence == "permanent":
-        init_file = target_dir / "__init__.py"
-        if not init_file.exists():
-            init_file.write_text("", encoding="utf-8")
-
+    budget_chars: int = 20000,
+) -> dict:
     import_hint = (
         "Import modules from `src/` directly (e.g. `from pr_sqa... import ...`), PYTHONPATH includes `src`."
         if (repo_root / "src").is_dir()
         else "Import modules relative to repository root."
     )
-    user_payload = {
+    payload: dict = {
+        "pr_intent": ctx.pr_intent,
         "import_root_hint": import_hint,
         "changed_files": [f.path for f in ctx.diff.files],
         "changed_file_excerpts": _collect_file_excerpts(repo_root, ctx),
         "impacted_files": ctx.call_graph.impacted_files,
+        "downstream_callers": ctx.call_graph.downstream_callers,
         "impacted_signatures": ctx.call_graph.impacted_signatures,
-        "raw_diff": ctx.diff.raw_diff[:10000],
+        "caller_excerpts": ctx.call_graph.caller_excerpts,
+        "affected_test_files": ctx.call_graph.affected_test_files,
+        "existing_test_excerpts": ctx.call_graph.existing_test_excerpts,
+        "raw_diff": ctx.diff.raw_diff[:6000],
         "synthesize_benchmarks": cfg.synthesize_benchmarks,
         "lead_test_request": ctx.telemetry_summary.get("lead_test_request", ""),
     }
+    if len(json.dumps(payload)) <= budget_chars:
+        return payload
+    payload["existing_test_excerpts"] = {}
+    payload["caller_excerpts"] = {}
+    payload["raw_diff"] = ctx.diff.raw_diff[:3000]
+    if len(json.dumps(payload)) <= budget_chars:
+        return payload
+    payload["changed_file_excerpts"] = {}
+    payload["downstream_callers"] = {}
+    payload["impacted_signatures"] = {}
+    return payload
 
-    raw = llm.complete_json(_SYSTEM_PROMPT, json.dumps(user_payload))
+
+def _materialize_generated_artifacts(
+    repo_root: Path,
+    raw: dict,
+    cfg: TestsConfig,
+    persistence: Literal["ephemeral", "permanent"],
+    target_dir: Path,
+) -> list[GeneratedArtifact]:
     artifacts: list[GeneratedArtifact] = []
     used_names: set[str] = set()
-
     items = list(raw.get("tests", []))
     if cfg.synthesize_benchmarks:
         items.extend(raw.get("benchmarks", []))
 
     for item in items:
+        if not isinstance(item, dict):
+            continue
         kind = str(item.get("kind", "unit_test"))
         if kind not in {"unit_test", "integration_test", "benchmark"}:
             kind = "unit_test"
-
         content = str(item.get("content", "")).strip()
         if not content:
             continue
-
-        # Deterministic guard: validate Python syntax and verify tests contain actual test functions
         try:
             tree = ast.parse(content)
         except SyntaxError:
@@ -177,8 +378,47 @@ def synthesize_tests(
                 rationale=str(item.get("rationale", "")),
             )
         )
-
     return artifacts
+
+
+def plan_and_synthesize_tests(
+    repo_root: Path,
+    ctx: ContextBundle,
+    llm: LLMProvider,
+    cfg: TestsConfig,
+    toolchain: RepoToolchain | None = None,
+    max_tool_steps: int = 0,
+) -> TestSynthesisOutcome:
+    """Plan tests, synthesize new tests/benchmarks, and propose/verify edits to existing tests."""
+    if not cfg.synthesize_tests or not ctx.diff.files:
+        return TestSynthesisOutcome()
+
+    persistence = choose_persistence(ctx, cfg)
+    target_dir = repo_root / (cfg.permanent_dir if persistence == "permanent" else cfg.ephemeral_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if persistence == "permanent":
+        init_file = target_dir / "__init__.py"
+        if not init_file.exists():
+            init_file.write_text("", encoding="utf-8")
+
+    payload_dict = _build_synth_payload_dict(repo_root, ctx, cfg)
+    raw = run_json_tool_loop(llm, _SYSTEM_PROMPT, payload_dict, toolchain=toolchain, max_steps=max_tool_steps)
+
+    return TestSynthesisOutcome(
+        artifacts=_materialize_generated_artifacts(repo_root, raw, cfg, persistence, target_dir),
+        suggested_tests=_parse_suggestions(list(raw.get("suggested_tests", []))),
+        proposed_edits=_process_test_edits(repo_root, list(raw.get("test_edits", [])), cfg),
+    )
+
+
+def synthesize_tests(
+    repo_root: Path,
+    ctx: ContextBundle,
+    llm: LLMProvider,
+    cfg: TestsConfig,
+) -> list[GeneratedArtifact]:
+    """Backwards-compatible helper returning synthesized test/benchmark artifacts."""
+    return plan_and_synthesize_tests(repo_root, ctx=ctx, llm=llm, cfg=cfg).artifacts
 
 
 def repair_synthesized_tests(

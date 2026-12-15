@@ -19,6 +19,8 @@ from pr_sqa.models import (
     GeneratedArtifact,
     PRReport,
     PipelineTelemetry,
+    ProposedTestEdit,
+    SuggestedTest,
     SuiteRunResult,
     VerificationResult,
 )
@@ -116,12 +118,44 @@ def _render_findings_sections(
     artifacts: list[GeneratedArtifact],
     blocking_findings: list[Finding],
     advisory_findings: list[Finding],
+    suggested_tests: list[SuggestedTest] | None = None,
+    proposed_edits: list[ProposedTestEdit] | None = None,
 ) -> list[str]:
     lines: list[str] = []
     if artifacts:
         lines.extend(["", "### Synthesized Tests & Benchmarks"])
         for art in artifacts:
             lines.append(f"- `{art.path}` (`{art.kind}`, `{art.persistence}`): {art.rationale}")
+
+    if suggested_tests:
+        lines.extend(["", "### Suggested Tests (Feature & Call-Graph Coverage)"])
+        for st in suggested_tests:
+            lines.append(
+                f"- **[{st.priority.upper()}]** `{st.target_file}` (`{st.kind}`) — {st.scenario}: {st.rationale}"
+            )
+
+    if proposed_edits:
+        lines.extend(["", "### Proposed Edits to Existing Tests"])
+        for edit in proposed_edits:
+            verif_badge = (
+                "verified PASS"
+                if edit.verified is True
+                else ("verified FAIL" if edit.verified is False else "unverified")
+            )
+            state_badge = "applied" if edit.applied else "preview"
+            lines.append(
+                f"- `{edit.target_file}` (`{edit.mode}`, {state_badge}, {verif_badge}): {edit.rationale}"
+            )
+            lines.extend(
+                [
+                    f"  <details><summary>Patch for <code>{edit.target_file}</code></summary>",
+                    "",
+                    "```diff",
+                    edit.unified_diff,
+                    "```",
+                    "  </details>",
+                ]
+            )
 
     if blocking_findings:
         lines.extend(["", "### Blocking Issues"])
@@ -136,6 +170,42 @@ def _render_findings_sections(
     return lines
 
 
+def _render_header_lines(
+    ctx: ContextBundle,
+    analysis: AnalysisResult,
+    verification: VerificationResult,
+    verdict: str,
+) -> list[str]:
+    added_total = sum(f.added_lines for f in ctx.diff.files)
+    removed_total = sum(f.removed_lines for f in ctx.diff.files)
+    risk_str = f"{ctx.risk.level} ({ctx.risk.score}/100)" if ctx.risk else "LOW"
+
+    lines = [
+        REPORT_MARKER,
+        f"## PR SQA Report — **{verdict}**",
+        "",
+        f"**Summary:** {analysis.summary}",
+        f"**Intent:** `{analysis.pr_intent}` | **Risk profile:** `{risk_str}` | **Diff:** {len(ctx.diff.files)} file(s) (`+{added_total}` / `-{removed_total}` lines) | **Blast radius:** {len(ctx.call_graph.impacted_files)} impacted file(s)",
+    ]
+    if analysis.call_graph_impact_summary:
+        lines.append(f"**Call-graph assessment:** {analysis.call_graph_impact_summary}")
+    if analysis.rubric_scores:
+        lines.append("**Review rubric:** " + " | ".join(f"`{k}`: {v}" for k, v in analysis.rubric_scores.items()))
+    if verification.coverage is not None:
+        cov = verification.coverage
+        lines.append(
+            f"**Diff line coverage:** `{cov.covered_lines}/{cov.total_executable_lines}` executable added lines (`{cov.coverage_pct}%`)"
+        )
+    if ctx.risk and ctx.risk.reasons:
+        lines.append(f"**Risk signals:** {'; '.join(ctx.risk.reasons)}")
+    if ctx.co_changed_files:
+        companions = ", ".join(
+            f"`{path}` ({int(ratio * 100)}%)" for path, ratio in list(ctx.co_changed_files.items())[:5]
+        )
+        lines.append(f"**Historical companion files (untouched in PR):** {companions}")
+    return lines
+
+
 def build_report(
     ctx: ContextBundle,
     analysis: AnalysisResult,
@@ -143,46 +213,28 @@ def build_report(
     verification: VerificationResult,
     review_cfg: ReviewConfig,
     telemetry: PipelineTelemetry | None = None,
+    suggested_tests: list[SuggestedTest] | None = None,
+    proposed_test_edits: list[ProposedTestEdit] | None = None,
 ) -> PRReport:
     """Render a clear, pragmatic PR report. Style/optimizations never fail a working PR."""
     blocking_findings = [f for f in analysis.findings if f.severity == "blocking"]
     advisory_findings = [f for f in analysis.findings if f.severity != "blocking"]
-
     tests_ok = verification.all_passed or not review_cfg.block_on_test_failure
     verdict: Literal["PASS", "CHANGES_REQUESTED"] = (
         "PASS" if (analysis.valid and not blocking_findings and tests_ok) else "CHANGES_REQUESTED"
     )
 
-    added_total = sum(f.added_lines for f in ctx.diff.files)
-    removed_total = sum(f.removed_lines for f in ctx.diff.files)
-    risk_str = f"{ctx.risk.level} ({ctx.risk.score}/100)" if ctx.risk else "LOW"
-
-    lines: list[str] = [
-        REPORT_MARKER,
-        f"## PR SQA Report — **{verdict}**",
-        "",
-        f"**Summary:** {analysis.summary}",
-        f"**Risk profile:** `{risk_str}` | **Diff:** {len(ctx.diff.files)} file(s) (`+{added_total}` / `-{removed_total}` lines) | **Blast radius:** {len(ctx.call_graph.impacted_files)} impacted file(s)",
-    ]
-
-    if verification.coverage is not None:
-        cov = verification.coverage
-        lines.append(
-            f"**Diff line coverage:** `{cov.covered_lines}/{cov.total_executable_lines}` executable added lines (`{cov.coverage_pct}%`)"
-        )
-
-    if ctx.risk and ctx.risk.reasons:
-        lines.append(f"**Risk signals:** {'; '.join(ctx.risk.reasons)}")
-
-    if ctx.co_changed_files:
-        companions = ", ".join(
-            f"`{path}` ({int(ratio * 100)}%)" for path, ratio in list(ctx.co_changed_files.items())[:5]
-        )
-        lines.append(f"**Historical companion files (untouched in PR):** {companions}")
-
+    lines = _render_header_lines(ctx, analysis, verification, verdict)
     lines.extend(_render_suites_and_benchmarks(verification))
-    lines.extend(_render_findings_sections(artifacts, blocking_findings, advisory_findings))
-
+    lines.extend(
+        _render_findings_sections(
+            artifacts,
+            blocking_findings,
+            advisory_findings,
+            suggested_tests=suggested_tests,
+            proposed_edits=proposed_test_edits,
+        )
+    )
     if telemetry is not None:
         tok_total = telemetry.prompt_tokens + telemetry.completion_tokens
         fb_note = " (fallback active)" if telemetry.fallback_used else ""
@@ -202,6 +254,8 @@ def build_report(
         risk=ctx.risk,
         sarif=build_sarif(analysis),
         telemetry=telemetry,
+        suggested_tests=list(suggested_tests or []),
+        proposed_test_edits=list(proposed_test_edits or []),
     )
 
 
@@ -209,6 +263,8 @@ def _format_finding(f: Finding, prefix: str) -> list[str]:
     loc = f"{f.file_path}:{f.line}" if f.line else f.file_path
     src_badge = f"static:{f.rule_id}" if f.source == "static" and f.rule_id else f.source
     out = [f"- **[{f.category.upper()}] (`{src_badge}`) `{loc}` — {f.summary}**: {f.explanation}"]
+    if f.evidence:
+        out.append(f"  - *Evidence:* {f.evidence}")
     if f.suggestion:
         out.append(f"  - *{prefix}:* {f.suggestion}")
     return out

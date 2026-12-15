@@ -59,7 +59,7 @@ class TestCallGraph(unittest.TestCase):
 
             first = CallGraphIndex()
             first.index_repository(root, use_cache=True)
-            self.assertTrue((root / ".pr-sqa/cache/callgraph_v3.json").exists())
+            self.assertTrue((root / ".pr-sqa/cache/callgraph_v4.json").exists())
 
             second = CallGraphIndex()
             second.index_repository(root, use_cache=True)
