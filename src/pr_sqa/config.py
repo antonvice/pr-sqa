@@ -23,11 +23,11 @@ DEFAULT_IGNORE_PATHS = [
 @dataclass(slots=True)
 class LLMConfig:
     provider: str = "mock"
-    model: str = "llama3.1:8b"
+    model: str = "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
     base_url: str = "http://localhost:11434/v1"
     api_key: str = ""
     temperature: float = 0.1
-    timeout_seconds: int = 60
+    timeout_seconds: int = 180
     max_retries: int = 1
     fallback_provider: str = ""
     fallback_model: str = ""
@@ -113,11 +113,11 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
 
     llm = LLMConfig(
         provider=os.getenv("PR_SQA_LLM_PROVIDER") or llm_raw.get("provider", "mock"),
-        model=os.getenv("PR_SQA_LLM_MODEL") or llm_raw.get("model", "llama3.1:8b"),
+        model=os.getenv("PR_SQA_LLM_MODEL") or llm_raw.get("model", "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"),
         base_url=os.getenv("PR_SQA_LLM_BASE_URL") or llm_raw.get("base_url", "http://localhost:11434/v1"),
         api_key=os.getenv("PR_SQA_LLM_API_KEY") or llm_raw.get("api_key", ""),
         temperature=float(llm_raw.get("temperature", 0.1)),
-        timeout_seconds=int(llm_raw.get("timeout_seconds", 60)),
+        timeout_seconds=int(llm_raw.get("timeout_seconds", 180)),
         max_retries=int(llm_raw.get("max_retries", 1)),
         fallback_provider=os.getenv("PR_SQA_LLM_FALLBACK_PROVIDER") or llm_raw.get("fallback_provider", ""),
         fallback_model=os.getenv("PR_SQA_LLM_FALLBACK_MODEL") or llm_raw.get("fallback_model", ""),

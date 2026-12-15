@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 DEFAULT_CONFIG_TOML = """[llm]
-# Model-agnostic adapter: "mock", "openai_compat", "ollama", or "anthropic"
-# Swap models or self-hosted endpoints cleanly without touching pipeline code.
+# Model-agnostic adapter: "mock", "openai_compat", "ollama", "lmstudio", or "anthropic"
+# Swap models or self-hosted endpoints with `pr-sqa use <preset>` without touching pipeline code.
 provider = "mock"
-model = "llama3.1:8b"
+model = "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
 base_url = "http://localhost:11434/v1"
 temperature = 0.1
-timeout_seconds = 60
+timeout_seconds = 180
 max_retries = 1
 # fallback_provider = "ollama"
 # fallback_model = "llama3.1:8b"

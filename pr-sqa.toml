@@ -1,11 +1,11 @@
 [llm]
-# Model-agnostic adapter: "mock", "openai_compat", "ollama", or "anthropic"
-# Swap models cleanly without touching pipeline logic if a model is deprecated.
-provider = "mock"
-model = "llama3.1:8b"
+# Model-agnostic adapter: "mock", "openai_compat", "ollama", "lmstudio", or "anthropic"
+# Swap models cleanly with `./pr-sqa use <preset>` (unsloth-qwen, openai, anthropic, mock).
+provider = "ollama"
+model = "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
 base_url = "http://localhost:11434/v1"
 temperature = 0.1
-timeout_seconds = 60
+timeout_seconds = 180
 max_retries = 1
 # Optional automatic failover if primary model is deprecated or unreachable:
 # fallback_provider = "ollama"

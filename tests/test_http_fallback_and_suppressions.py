@@ -1,7 +1,9 @@
 import io
 import json
 import os
+import subprocess
 import tempfile
+import tomllib
 import unittest
 import urllib.error
 from pathlib import Path
@@ -275,6 +277,72 @@ class TestHTTPFallbackAndSuppressions(unittest.TestCase):
             with patch("sys.stdout", new=io.StringIO()):
                 self.assertEqual(main(["clean", "--repo", str(root), "--all"]), 0)
             self.assertFalse((root / ".pr-sqa").exists())
+
+    def test_cli_use_preset_and_check_auto_detect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (repo / "app.py").write_text("def x():\n    return 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            with patch("sys.stdout", new=io.StringIO()):
+                self.assertEqual(main(["use", "unsloth-qwen", "--repo", str(repo)]), 0)
+            parsed = tomllib.loads((repo / "pr-sqa.toml").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["llm"]["provider"], "ollama")
+            self.assertIn("unsloth/Qwen", parsed["llm"]["model"])
+
+            with patch("sys.stdout", new=io.StringIO()):
+                self.assertEqual(main(["use", "openai", "--repo", str(repo)]), 0)
+            parsed = tomllib.loads((repo / "pr-sqa.toml").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["llm"]["provider"], "openai_compat")
+
+            # Dirty working tree should auto-run check against WORKING and save .pr-sqa/last_report.md
+            (repo / "app.py").write_text("def x():\n    return 2\n", encoding="utf-8")
+            with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=io.StringIO()):
+                rc = main(["check", "--repo", str(repo), "--mock"])
+            self.assertEqual(rc, 0)
+            self.assertTrue((repo / ".pr-sqa" / "last_report.md").exists())
+
+    def test_local_llm_response_format_fallback_and_connection_hint(self) -> None:
+        seen_payloads: list[dict] = []
+
+        def _fake_urlopen(req, timeout=60):
+            payload = json.loads(req.data.decode("utf-8"))
+            seen_payloads.append(payload)
+            if "response_format" in payload:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b'{"error":"response_format is not supported"}'),
+                )
+            return _FakeHTTPResponse(
+                200,
+                {"choices": [{"message": {"content": '{"valid": true, "summary": "Retried cleanly", "findings": []}'}}]},
+            )
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            cfg = LLMConfig(provider="ollama", model="unsloth-qwen", base_url="http://localhost:11434/v1", max_retries=1)
+            provider = OpenAICompatLLMProvider(cfg)
+            res = provider.complete_json("sys", "{}")
+            self.assertEqual(res["summary"], "Retried cleanly")
+            self.assertEqual(len(seen_payloads), 2)
+            self.assertNotIn("response_format", seen_payloads[1])
+
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("Connection refused")):
+            cfg = LLMConfig(provider="ollama", model="hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M", max_retries=0)
+            with self.assertRaises(RuntimeError) as ctx_err:
+                OpenAICompatLLMProvider(cfg).complete_json("sys", "{}")
+            self.assertIn("--mock", str(ctx_err.exception))
 
 
 if __name__ == "__main__":

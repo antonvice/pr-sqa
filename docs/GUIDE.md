@@ -74,12 +74,13 @@ Edit `pr-sqa.toml` in your repository root to match your stack and policy:
 
 ```toml
 [llm]
-# Supported providers: "mock", "ollama", "openai_compat", "anthropic"
+# Supported providers: "ollama", "lmstudio", "openai_compat", "anthropic", "mock"
+# Switch presets cleanly with: pr-sqa use unsloth-qwen | openai | anthropic | mock
 provider = "ollama"
-model = "qwen2.5-coder:14b"
+model = "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
 base_url = "http://localhost:11434/v1"
 temperature = 0.1
-timeout_seconds = 60
+timeout_seconds = 180
 max_retries = 1
 
 [context]
@@ -142,17 +143,22 @@ In your target repository on GitHub, go to **Settings -> Secrets and variables -
 
 > **Important:** Keep `fetch-depth: 0` in `actions/checkout@v4` so PR SQA can compute merge-base diffs and read recent commit history.
 
-### Step 6: Run Locally Before Pushing
+### Step 6: Dead-Simple Local Checks
 
 ```bash
-# Compare current branch against main
-pr-sqa run --base main --head HEAD
+# Auto-detect your dirty files, feature branch, or last commit and run PR SQA:
+pr-sqa check
 
-# Check uncommitted local changes before committing (ephemeral tests only)
-pr-sqa run --base HEAD --head WORKING --ephemeral
+# Run offline without starting an LLM server:
+pr-sqa check --mock
 
-# Override provider/mode on the fly and save JSON or SARIF 2.1.0 report
-pr-sqa run --base main --head HEAD --provider ollama --model llama3.1:8b --format json --output .pr-sqa/report.json
+# Switch LLM presets without editing pr-sqa.toml manually:
+pr-sqa use unsloth-qwen   # Local Unsloth Qwen2.5-Coder 7B via Ollama
+pr-sqa use openai         # Cloud OpenAI API (uses PR_SQA_LLM_API_KEY)
+pr-sqa use anthropic      # Cloud Anthropic API (uses PR_SQA_LLM_API_KEY)
+
+# Explicit diff range & JSON / SARIF export:
+pr-sqa run --base main --head HEAD --format json --output .pr-sqa/report.json
 pr-sqa run --base main --head HEAD --format sarif --output .pr-sqa/report.sarif
 ```
 

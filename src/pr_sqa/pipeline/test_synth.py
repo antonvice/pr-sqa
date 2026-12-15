@@ -15,14 +15,15 @@ from pr_sqa.models import ContextBundle, GeneratedArtifact, SuiteRunResult
 _SAFE_STEM_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _SYSTEM_PROMPT = """task: synthesize_tests
 You convert a git diff and its call-graph context into concrete Python unittest cases and optional micro-benchmarks.
-Return strict JSON:
+Use the provided `changed_file_excerpts` and `import_root_hint` so imports and signatures match the real code.
+Return strict JSON only:
 {
   "tests": [
     {
       "filename": "test_feature_x.py",
       "kind": "unit_test" | "integration_test",
       "rationale": "why this test verifies the diff",
-      "content": "valid runnable python unittest code"
+      "content": "import unittest\\n\\nclass TestFeatureX(unittest.TestCase):\\n    def test_behavior(self):\\n        self.assertTrue(True)\\n"
     }
   ],
   "benchmarks": [
@@ -87,6 +88,21 @@ def _unique_filename(raw_name: str, kind: str, used_names: set[str]) -> str:
     return unique
 
 
+def _collect_file_excerpts(repo_root: Path, ctx: ContextBundle, max_files: int = 3) -> dict[str, str]:
+    excerpts: dict[str, str] = {}
+    for fdiff in ctx.diff.files:
+        if fdiff.status == "deleted" or not fdiff.path.endswith(".py"):
+            continue
+        if Path(fdiff.path).name.startswith("test_"):
+            continue
+        target = repo_root / fdiff.path
+        if target.is_file():
+            excerpts[fdiff.path] = target.read_text(encoding="utf-8", errors="ignore")[:2500]
+        if len(excerpts) >= max_files:
+            break
+    return excerpts
+
+
 def synthesize_tests(
     repo_root: Path,
     ctx: ContextBundle,
@@ -107,11 +123,18 @@ def synthesize_tests(
         if not init_file.exists():
             init_file.write_text("", encoding="utf-8")
 
+    import_hint = (
+        "Import modules from `src/` directly (e.g. `from pr_sqa... import ...`), PYTHONPATH includes `src`."
+        if (repo_root / "src").is_dir()
+        else "Import modules relative to repository root."
+    )
     user_payload = {
+        "import_root_hint": import_hint,
         "changed_files": [f.path for f in ctx.diff.files],
+        "changed_file_excerpts": _collect_file_excerpts(repo_root, ctx),
         "impacted_files": ctx.call_graph.impacted_files,
         "impacted_signatures": ctx.call_graph.impacted_signatures,
-        "raw_diff": ctx.diff.raw_diff[:12000],
+        "raw_diff": ctx.diff.raw_diff[:10000],
         "synthesize_benchmarks": cfg.synthesize_benchmarks,
         "lead_test_request": ctx.telemetry_summary.get("lead_test_request", ""),
     }

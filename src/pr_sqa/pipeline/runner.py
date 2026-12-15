@@ -106,8 +106,12 @@ def run_verification(
             return VerificationResult(mode="docker", suites=[build_err], benchmarks=[], coverage=None)
 
     suites: list[SuiteRunResult] = []
-    affected_cmd = _build_affected_test_cmd(cfg, affected_test_files or [])
-    if cfg.run_affected_first and affected_cmd:
+    should_run_affected = (
+        cfg.run_affected_first
+        and (cfg.fail_fast or cfg.integration_test_cmd != cfg.unit_test_cmd)
+    )
+    affected_cmd = _build_affected_test_cmd(cfg, affected_test_files or []) if should_run_affected else None
+    if affected_cmd:
         aff_res = _exec_suite(repo_root, cfg, "affected-tests (fast-path)", affected_cmd)
         suites.append(aff_res)
         if not aff_res.passed and cfg.fail_fast:

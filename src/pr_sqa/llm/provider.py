@@ -1,4 +1,4 @@
-"""Model-agnostic LLM adapter with fallback failover and token/latency telemetry."""
+"""Model-agnostic LLM adapter with local Unsloth/Ollama resilience, fallback failover, and telemetry."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ class MockLLMProvider:
                     "file_path": first_file,
                     "summary": "Mock mode active",
                     "explanation": "Configure [llm] provider = 'openai_compat', 'ollama', or 'anthropic' in pr-sqa.toml for real diff analysis.",
-                    "suggestion": "Run with a local Ollama model or API key when ready.",
+                    "suggestion": "Run `./pr-sqa use unsloth-qwen` for local Qwen or `./pr-sqa use openai` for cloud APIs.",
                 }
             ],
         }
@@ -136,10 +136,23 @@ class _BaseHTTPJsonProvider:
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")[:500]
                 exc.close()
+                # Some local OpenAI-compatible servers reject response_format; retry once without it
+                if exc.code == 400 and "response_format" in payload and "response_format" in detail:
+                    payload = {k: v for k, v in payload.items() if k != "response_format"}
+                    last_err = RuntimeError(f"LLM HTTP {exc.code} from {url}: {detail}")
+                    continue
                 last_err = RuntimeError(f"LLM HTTP {exc.code} from {url}: {detail}")
                 if exc.code < 500 and exc.code != 429:
                     raise last_err from exc
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            except urllib.error.URLError as exc:
+                if "localhost" in url or "127.0.0.1" in url:
+                    last_err = RuntimeError(
+                        f"Cannot reach local LLM server at {url} ({exc.reason}). "
+                        f"Start Ollama/LM Studio with `{self.cfg.model}` or pass `--mock` to run offline."
+                    )
+                else:
+                    last_err = RuntimeError(f"LLM request to {url} failed: {exc}")
+            except (TimeoutError, json.JSONDecodeError) as exc:
                 last_err = RuntimeError(f"LLM request to {url} failed: {exc}")
 
         assert last_err is not None
@@ -147,7 +160,7 @@ class _BaseHTTPJsonProvider:
 
 
 class OpenAICompatLLMProvider(_BaseHTTPJsonProvider):
-    """Zero-dependency OpenAI-compatible HTTP client (OpenAI, Ollama /v1, vLLM, OpenRouter)."""
+    """Zero-dependency OpenAI-compatible HTTP client (Ollama /v1, llama.cpp, LM Studio, vLLM, OpenAI)."""
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
         base = self.cfg.base_url.rstrip("/")
@@ -160,21 +173,28 @@ class OpenAICompatLLMProvider(_BaseHTTPJsonProvider):
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if self.cfg.provider.lower() in {"openai", "openai_compat"}:
+        if self.cfg.provider.lower() in {"openai", "openai_compat", "ollama", "lmstudio"}:
             payload["response_format"] = {"type": "json_object"}
 
         headers = {"Content-Type": "application/json"}
         if self.cfg.api_key:
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
 
-        body = self._post_json(url, payload, headers)
-        usage = body.get("usage", {}) if isinstance(body, dict) else {}
-        self.last_usage = (
-            int(usage.get("prompt_tokens", 0) or 0),
-            int(usage.get("completion_tokens", 0) or 0),
-        )
-        content = body["choices"][0]["message"]["content"]
-        return extract_json_object(content)
+        attempts = max(1, self.cfg.max_retries + 1)
+        last_parse_err: Exception | None = None
+        for _ in range(attempts):
+            body = self._post_json(url, payload, headers)
+            usage = body.get("usage", {}) if isinstance(body, dict) else {}
+            self.last_usage = (
+                int(usage.get("prompt_tokens", 0) or 0),
+                int(usage.get("completion_tokens", 0) or 0),
+            )
+            content = body["choices"][0]["message"]["content"]
+            try:
+                return extract_json_object(content)
+            except (ValueError, json.JSONDecodeError) as exc:
+                last_parse_err = exc
+        raise RuntimeError(f"Model {self.cfg.model} returned invalid JSON: {last_parse_err}")
 
 
 class AnthropicLLMProvider(_BaseHTTPJsonProvider):
@@ -264,7 +284,7 @@ def _build_single_provider(cfg: LLMConfig) -> LLMProvider:
     provider = cfg.provider.lower()
     if provider == "mock":
         return MockLLMProvider()
-    if provider in {"openai_compat", "openai", "ollama", "vllm"}:
+    if provider in {"openai_compat", "openai", "ollama", "vllm", "lmstudio"}:
         return OpenAICompatLLMProvider(cfg)
     if provider == "anthropic":
         return AnthropicLLMProvider(cfg)
