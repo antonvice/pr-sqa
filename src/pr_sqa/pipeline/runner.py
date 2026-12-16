@@ -258,8 +258,8 @@ def _compare_and_update_baselines(
 
 
 def _local_env(repo_root: Path) -> dict[str, str]:
-    """Preserve active Python toolchain and support src/-layout repositories."""
-    env = os.environ.copy()
+    """Preserve active Python toolchain and isolate PR SQA's own LLM overrides/keys from user test suites."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PR_SQA_LLM_")}
     py_bin_dir = str(Path(sys.executable).parent)
     existing_path = env.get("PATH", "")
     if py_bin_dir not in existing_path.split(os.pathsep):

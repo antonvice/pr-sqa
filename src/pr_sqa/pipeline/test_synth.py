@@ -77,10 +77,34 @@ Return strict JSON only:
 """
 
 _REPAIR_PROMPT = """task: repair_test
-Fix the import or setup error in this synthesized Python unittest file without weakening assertions.
+Fix the import, discovery (`unittest.TestCase` subclass + `def test_...` methods), attribute, or setup error in this concise (<= 35 lines) Python test file without weakening valid assertions.
 Return strict JSON:
 {
   "content": "valid runnable python unittest code"
+}
+"""
+
+_COMPACT_SYSTEM_PROMPT = """task: synthesize_tests
+You are a pragmatic SQA engineer writing concise verification tests for a pull request.
+Given `target_language`, `pr_intent`, `changed_file_excerpts`, `caller_excerpts`, and `existing_test_excerpts`:
+- Generate at most 1 concise test file (`<= 30` lines) verifying the changed behavior or caller contract.
+- For Python, ALWAYS import `unittest`, subclass `unittest.TestCase`, and use `self.assert...` inside `def test_...` methods.
+- ONLY reference symbols/methods/attributes explicitly seen in `changed_file_excerpts`, `raw_diff`, or tools (never invent helpers).
+- Keep `benchmarks` empty unless performance changed significantly; give 1-2 short `suggested_tests`.
+
+Return strict JSON:
+{
+  "tests": [
+    {
+      "filename": "test_pr_change.py",
+      "kind": "unit_test",
+      "rationale": "short why",
+      "content": "import unittest\\n\\nclass TestPRChange(unittest.TestCase):\\n    def test_behavior(self):\\n        self.assertTrue(True)\\n"
+    }
+  ],
+  "benchmarks": [],
+  "suggested_tests": [{"scenario": "short scenario", "target_file": "tests/test_target.py", "priority": "high", "kind": "unit_test", "rationale": "short why"}],
+  "test_edits": []
 }
 """
 
@@ -178,7 +202,30 @@ def _unique_filename(raw_name: str, kind: str, used_names: set[str], lang: str =
     return unique
 
 
-def _collect_file_excerpts(repo_root: Path, ctx: ContextBundle, max_files: int = 3) -> dict[str, str]:
+def _excerpt_around_changes(text: str, added_lines: list[int], max_chars: int = 2400) -> str:
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    if not added_lines:
+        return "\n".join(f"{i} | {line}" for i, line in enumerate(lines[:60], start=1))[:max_chars]
+
+    keep: set[int] = set(range(1, min(len(lines), 30) + 1))
+    for ln in added_lines[:30]:
+        for offset in range(-12, 16):
+            cand = ln + offset
+            if 1 <= cand <= len(lines):
+                keep.add(cand)
+    out: list[str] = []
+    prev = 0
+    for ln in sorted(keep):
+        if prev and ln > prev + 1:
+            out.append("...")
+        out.append(f"{ln} | {lines[ln - 1]}")
+        prev = ln
+    return "\n".join(out)[:max_chars]
+
+
+def _collect_file_excerpts(repo_root: Path, ctx: ContextBundle, max_files: int = 4) -> dict[str, str]:
     excerpts: dict[str, str] = {}
     code_exts = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".rs")
     for fdiff in ctx.diff.files:
@@ -188,7 +235,8 @@ def _collect_file_excerpts(repo_root: Path, ctx: ContextBundle, max_files: int =
             continue
         target = repo_root / fdiff.path
         if target.is_file():
-            excerpts[fdiff.path] = target.read_text(encoding="utf-8", errors="ignore")[:2200]
+            raw = target.read_text(encoding="utf-8", errors="ignore")
+            excerpts[fdiff.path] = _excerpt_around_changes(raw, fdiff.added_line_numbers)
         if len(excerpts) >= max_files:
             break
     return excerpts
@@ -373,9 +421,14 @@ def _build_synth_payload_dict(
     }
     if len(json.dumps(payload)) <= budget_chars:
         return payload
+    payload["raw_diff"] = ctx.diff.raw_diff[:2500]
     payload["existing_test_excerpts"] = {}
     payload["caller_excerpts"] = {}
-    payload["raw_diff"] = ctx.diff.raw_diff[:3000]
+    if len(json.dumps(payload)) <= budget_chars:
+        return payload
+    payload["changed_file_excerpts"] = {
+        k: v[:900] for k, v in list(payload["changed_file_excerpts"].items())[:4]
+    }
     if len(json.dumps(payload)) <= budget_chars:
         return payload
     payload["changed_file_excerpts"] = {}
@@ -445,11 +498,12 @@ def plan_and_synthesize_tests(
         if not init_file.exists():
             init_file.write_text("", encoding="utf-8")
 
-    budget = 14000 if compact_prompts else 20000
-    steps = min(max_tool_steps, 2) if compact_prompts else max_tool_steps
+    budget = 10000 if compact_prompts else 20000
+    steps = min(max_tool_steps, 1) if compact_prompts else max_tool_steps
+    system_prompt = _COMPACT_SYSTEM_PROMPT if compact_prompts else _SYSTEM_PROMPT
     payload_dict = _build_synth_payload_dict(repo_root, ctx, cfg, budget_chars=budget)
     lang = str(payload_dict.get("target_language", "python"))
-    raw = run_json_tool_loop(llm, _SYSTEM_PROMPT, payload_dict, toolchain=toolchain, max_steps=steps)
+    raw = run_json_tool_loop(llm, system_prompt, payload_dict, toolchain=toolchain, max_steps=steps)
 
     return TestSynthesisOutcome(
         artifacts=_materialize_generated_artifacts(repo_root, raw, cfg, persistence, target_dir, lang=lang),
@@ -476,7 +530,7 @@ def repair_synthesized_tests(
 ) -> bool:
     """Attempt a 1-shot repair when synthesized tests fail due to import/setup errors."""
     error_text = f"{failed_suite.stderr}\n{failed_suite.stdout}"
-    setup_errors = ("ImportError", "ModuleNotFoundError", "NameError", "SyntaxError")
+    setup_errors = ("ImportError", "ModuleNotFoundError", "NameError", "SyntaxError", "NO TESTS RAN", "AttributeError")
     if not any(err in error_text for err in setup_errors):
         return False
 

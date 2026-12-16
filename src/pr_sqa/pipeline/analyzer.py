@@ -253,10 +253,10 @@ def analyze_pr(
             call_graph_impact_summary="No code files modified.",
         )
 
-    effective_budget = min(token_budget_chars, 14000) if compact_prompts else token_budget_chars
+    effective_budget = min(token_budget_chars, 10000) if compact_prompts else token_budget_chars
     payload_dict = _build_budgeted_payload_dict(ctx, review_cfg=review_cfg, budget_chars=effective_budget)
     prompt = _COMPACT_SYSTEM_PROMPT if compact_prompts else _SYSTEM_PROMPT
-    steps = min(max_tool_steps, 2) if compact_prompts else max_tool_steps
+    steps = min(max_tool_steps, 1) if compact_prompts else max_tool_steps
 
     raw = run_json_tool_loop(llm, prompt, payload_dict, toolchain=toolchain, max_steps=steps)
 

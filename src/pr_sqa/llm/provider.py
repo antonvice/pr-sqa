@@ -16,6 +16,7 @@ from typing import Protocol
 from pr_sqa.config import LLMConfig
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```$", re.DOTALL)
+_THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 
 
 class LLMProvider(Protocol):
@@ -37,8 +38,8 @@ class LLMUsageSnapshot:
 
 
 def extract_json_object(raw_text: str) -> dict:
-    """Parse JSON cleanly even if a model wraps it in Markdown fences or extra prose."""
-    text = raw_text.strip()
+    """Parse JSON cleanly even if a model emits <think> blocks, Markdown fences, or extra prose."""
+    text = _THINK_RE.sub("", raw_text).strip()
     fence_match = _FENCE_RE.match(text)
     if fence_match:
         text = fence_match.group(1).strip()
@@ -202,6 +203,8 @@ class OpenAICompatLLMProvider(_BaseHTTPJsonProvider):
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if self.cfg.max_tokens > 0:
+            payload["max_tokens"] = self.cfg.max_tokens
         if self.cfg.provider.lower() in {"openai", "openai_compat", "ollama", "lmstudio"}:
             payload["response_format"] = {"type": "json_object"}
 
@@ -293,6 +296,10 @@ class TrackedFallbackLLMProvider:
             # Cap cache entries so disk footprint stays bounded
             trimmed = dict(list(self._cache.items())[-200:])
             self.cache_file.write_text(json.dumps(trimmed), encoding="utf-8")
+            try:
+                self.cache_file.chmod(0o600)
+            except OSError:
+                pass
         except OSError:
             pass
 

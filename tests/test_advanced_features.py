@@ -9,7 +9,13 @@ from unittest.mock import MagicMock, patch
 from pr_sqa.config import LLMConfig, PRSqaConfig, RunnerConfig, ReviewConfig, TestsConfig, load_config
 from pr_sqa.context.collector import _read_learnings
 from pr_sqa.context.dependency_audit import parse_npm_audit_json, parse_pip_audit_json
-from pr_sqa.llm.provider import TrackedFallbackLLMProvider
+from pr_sqa.llm.provider import (
+    OpenAICompatLLMProvider,
+    TrackedFallbackLLMProvider,
+    extract_json_object,
+)
+from pr_sqa.pipeline.orchestrator import _is_local_llm
+from pr_sqa.pipeline.runner import _local_env, run_verification
 from pr_sqa.models import (
     AnalysisResult,
     CallGraphImpact,
@@ -295,6 +301,63 @@ class TestAdvancedFeatures(unittest.TestCase):
         self.assertGreaterEqual(report.passed, 2)
         md = format_eval_markdown(report)
         self.assertIn("pr-sqa Eval Benchmark", md)
+
+    def test_local_llm_detection_think_stripping_and_max_tokens(self) -> None:
+        raw = '<think>considering {fake: true}</think>\n```json\n{"valid": true, "findings": []}\n```'
+        self.assertEqual(extract_json_object(raw), {"valid": True, "findings": []})
+        self.assertTrue(_is_local_llm(LLMConfig(provider="ollama", base_url="http://localhost:11434/v1")))
+        self.assertTrue(_is_local_llm(LLMConfig(provider="openai_compat", base_url="http://127.0.0.1:18080/v1")))
+        self.assertFalse(_is_local_llm(LLMConfig(provider="mock", base_url="http://localhost:11434/v1")))
+        self.assertFalse(_is_local_llm(LLMConfig(provider="openai_compat", base_url="https://api.openai.com/v1")))
+
+        sent_bodies: list[dict] = []
+
+        class _Resp:
+            def read(self) -> bytes:
+                return json.dumps({"choices": [{"message": {"content": '{"ok": true}'}}]}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return None
+
+        def _fake_urlopen(req, timeout=60):
+            sent_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _Resp()
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            OpenAICompatLLMProvider(LLMConfig(provider="openai_compat", max_tokens=1234)).complete_json("s", "u")
+        self.assertEqual(sent_bodies[0]["max_tokens"], 1234)
+
+        with patch.dict(os.environ, {"PR_SQA_LLM_PROVIDER": "openai_compat", "PR_SQA_LLM_API_KEY": "secret"}):
+            cleaned_env = _local_env(Path.cwd())
+        self.assertNotIn("PR_SQA_LLM_PROVIDER", cleaned_env)
+        self.assertNotIn("PR_SQA_LLM_API_KEY", cleaned_env)
+
+    def test_synthesized_test_failure_advisory_unless_strict(self) -> None:
+        from pr_sqa.models import SuiteRunResult
+
+        ctx = ContextBundle(diff=DiffBundle("a", "b", files=[FileDiff("x.py", "modified", 1, 0)]), call_graph=CallGraphImpact())
+        analysis = AnalysisResult(valid=True, summary="ok")
+        verif = VerificationResult(
+            mode="local",
+            suites=[
+                SuiteRunResult(name="unit-tests", command="pytest", passed=True, exit_code=0, duration_seconds=0.1),
+                SuiteRunResult(
+                    name="synthesized-tests (.pr-sqa/generated_tests)",
+                    command="pytest",
+                    passed=False,
+                    exit_code=1,
+                    duration_seconds=0.1,
+                    stderr="AttributeError: draft mismatch",
+                ),
+            ],
+        )
+        pragmatic = build_report(ctx, analysis, [], verif, ReviewConfig(block_on_synthesized_test_failure=False))
+        self.assertEqual(pragmatic.verdict, "PASS")
+        strict = build_report(ctx, analysis, [], verif, ReviewConfig(block_on_synthesized_test_failure=True))
+        self.assertEqual(strict.verdict, "CHANGES_REQUESTED")
 
 
 if __name__ == "__main__":

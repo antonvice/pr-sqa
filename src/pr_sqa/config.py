@@ -29,6 +29,7 @@ class LLMConfig:
     base_url: str = "http://localhost:11434/v1"
     api_key: str = ""
     temperature: float = 0.1
+    max_tokens: int = 1600
     timeout_seconds: int = 180
     max_retries: int = 1
     max_tool_steps: int = 3
@@ -94,6 +95,7 @@ class RunnerConfig:
 @dataclass(slots=True)
 class ReviewConfig:
     block_on_test_failure: bool = True
+    block_on_synthesized_test_failure: bool = False
     block_on_security_critical: bool = True
     block_on_style_or_optimization: bool = False
     post_inline_comments: bool = False
@@ -116,13 +118,17 @@ class PRSqaConfig:
 
 def _load_llm_config(llm_raw: dict) -> LLMConfig:
     provider = os.getenv("PR_SQA_LLM_PROVIDER") or llm_raw.get("provider", "mock")
-    compact_default = str(provider).lower() in {"ollama", "lmstudio"}
+    base_url = os.getenv("PR_SQA_LLM_BASE_URL") or llm_raw.get("base_url", "http://localhost:11434/v1")
+    is_local_http = str(provider).lower() != "mock" and ("localhost" in base_url or "127.0.0.1" in base_url)
+    compact_default = str(provider).lower() in {"ollama", "lmstudio"} or is_local_http
+    max_tokens_env = os.getenv("PR_SQA_LLM_MAX_TOKENS")
     return LLMConfig(
         provider=provider,
         model=os.getenv("PR_SQA_LLM_MODEL") or llm_raw.get("model", "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"),
-        base_url=os.getenv("PR_SQA_LLM_BASE_URL") or llm_raw.get("base_url", "http://localhost:11434/v1"),
+        base_url=base_url,
         api_key=os.getenv("PR_SQA_LLM_API_KEY") or llm_raw.get("api_key", ""),
         temperature=float(llm_raw.get("temperature", 0.1)),
+        max_tokens=int(max_tokens_env) if max_tokens_env else int(llm_raw.get("max_tokens", 1600)),
         timeout_seconds=int(llm_raw.get("timeout_seconds", 180)),
         max_retries=int(llm_raw.get("max_retries", 1)),
         max_tool_steps=int(llm_raw.get("max_tool_steps", 3)),
@@ -249,6 +255,7 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
     ]
     review = ReviewConfig(
         block_on_test_failure=bool(review_raw.get("block_on_test_failure", True)),
+        block_on_synthesized_test_failure=bool(review_raw.get("block_on_synthesized_test_failure", False)),
         block_on_security_critical=bool(review_raw.get("block_on_security_critical", True)),
         block_on_style_or_optimization=bool(review_raw.get("block_on_style_or_optimization", False)),
         post_inline_comments=bool(review_raw.get("post_inline_comments", False)),

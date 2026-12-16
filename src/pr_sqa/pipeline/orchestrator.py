@@ -26,6 +26,14 @@ from pr_sqa.pipeline.runner import run_verification
 from pr_sqa.pipeline.test_synth import plan_and_synthesize_tests
 
 
+def _is_local_llm(llm_cfg) -> bool:
+    provider = str(llm_cfg.provider).lower()
+    if provider == "mock":
+        return False
+    base = str(llm_cfg.base_url).lower()
+    return provider in {"ollama", "lmstudio"} or "localhost" in base or "127.0.0.1" in base
+
+
 def _run_ai_stage(
     repo_root: Path,
     ctx: ContextBundle,
@@ -33,7 +41,8 @@ def _run_ai_stage(
     cfg: PRSqaConfig,
     toolchain: RepoToolchain | None,
 ) -> tuple:
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    workers = 1 if _is_local_llm(cfg.llm) else 2
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         analysis_future = pool.submit(
             analyze_pr,
             ctx,

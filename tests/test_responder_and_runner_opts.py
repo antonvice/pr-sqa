@@ -1,10 +1,12 @@
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from pr_sqa.cli import main
-from pr_sqa.config import RunnerConfig
+from pr_sqa.config import PRSqaConfig, RunnerConfig
 from pr_sqa.pipeline.responder import handle_pr_reply
 from pr_sqa.pipeline.runner import run_verification
 
@@ -29,22 +31,23 @@ class TestResponderAndRunnerOptions(unittest.TestCase):
         subprocess.run(["git", "commit", "-m", "feat: double calc"], cwd=repo, check=True, capture_output=True)
 
     def test_reply_handles_question_rerun_and_add_test(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"PR_SQA_LLM_PROVIDER": "mock"}):
             repo = Path(tmp)
             self._make_git_repo(repo)
+            cfg = PRSqaConfig()
 
-            qa = handle_pr_reply(repo, "@pr-sqa explain why calc changed")
+            qa = handle_pr_reply(repo, "@pr-sqa explain why calc changed", config=cfg)
             self.assertIn("PR SQA Reply", qa)
             self.assertIn("app.py", qa)
 
-            add_test = handle_pr_reply(repo, "@pr-sqa add-test negative input")
+            add_test = handle_pr_reply(repo, "@pr-sqa add-test negative input", config=cfg)
             self.assertIn("Added Test Verification", add_test)
             self.assertIn("**Status:** PASS", add_test)
 
-            rerun = handle_pr_reply(repo, "@pr-sqa rerun")
+            rerun = handle_pr_reply(repo, "@pr-sqa rerun", config=cfg)
             self.assertIn("pr-sqa (OpenCodeRabbit) — **PASS**", rerun)
 
-            rc = main(["reply", "--repo", str(repo), "--comment", "@pr-sqa summarize blast radius"])
+            rc = main(["reply", "--repo", str(repo), "--comment", "@pr-sqa summarize blast radius", "--mock"])
             self.assertEqual(rc, 0)
 
     def test_init_both_ci_and_pre_push_hook(self) -> None:

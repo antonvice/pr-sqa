@@ -272,7 +272,12 @@ def build_report(
     """Render a clear, pragmatic PR report. Style/optimizations never fail a working PR."""
     blocking_findings = [f for f in analysis.findings if f.severity == "blocking"]
     advisory_findings = [f for f in analysis.findings if f.severity != "blocking"]
-    tests_ok = verification.all_passed or not review_cfg.block_on_test_failure
+    blocking_suite_failure = any(
+        (not s.passed)
+        and (review_cfg.block_on_synthesized_test_failure or not s.name.startswith("synthesized-tests"))
+        for s in verification.suites
+    )
+    tests_ok = (not blocking_suite_failure) or not review_cfg.block_on_test_failure
     verdict: Literal["PASS", "CHANGES_REQUESTED"] = (
         "PASS" if (analysis.valid and not blocking_findings and tests_ok) else "CHANGES_REQUESTED"
     )
