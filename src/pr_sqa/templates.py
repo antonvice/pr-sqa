@@ -107,7 +107,7 @@ jobs:
 
       - name: Install PR SQA
         env:
-          PR_SQA_PACKAGE_SPEC: ${{ vars.PR_SQA_PACKAGE_SPEC || 'git+https://github.com/YOUR_ORG/pr-sqa.git' }}
+          PR_SQA_PACKAGE_SPEC: ${{ vars.PR_SQA_PACKAGE_SPEC || 'git+https://github.com/antonvice/pr-sqa.git' }}
         run: pip install --no-cache-dir "$PR_SQA_PACKAGE_SPEC"
 
       - name: Build custom runner image (optional)
@@ -172,7 +172,7 @@ pr_sqa:
     GIT_DEPTH: "0"
   before_script:
     - apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
-    - pip install --no-cache-dir "${PR_SQA_PACKAGE_SPEC:-git+https://github.com/YOUR_ORG/pr-sqa.git}"
+    - pip install --no-cache-dir "${PR_SQA_PACKAGE_SPEC:-git+https://github.com/antonvice/pr-sqa.git}"
   script:
     - pr-sqa run --base "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --head "HEAD" --post-comment --format markdown --output .pr-sqa/report.md
   artifacts:

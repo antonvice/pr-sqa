@@ -20,6 +20,11 @@ dev = [
 [project.scripts]
 pr-sqa = "pr_sqa.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/antonvice/pr-sqa"
+Repository = "https://github.com/antonvice/pr-sqa"
+Issues = "https://github.com/antonvice/pr-sqa/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

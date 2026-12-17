@@ -20,10 +20,10 @@ Choose whichever installation method fits your workflow:
 
 ```bash
 # Install from a Git repository (recommended for customer repos)
-pip install "git+https://github.com/YOUR_ORG/pr-sqa.git"
+pip install "git+https://github.com/antonvice/pr-sqa.git"
 
 # Or with uv / pipx as an isolated global CLI tool
-uv tool install "git+https://github.com/YOUR_ORG/pr-sqa.git"
+uv tool install "git+https://github.com/antonvice/pr-sqa.git"
 
 # Or locally from a cloned copy of pr-sqa
 pip install -e /path/to/pr-sqa
@@ -73,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: YOUR_ORG/pr-sqa@main
+      - uses: antonvice/pr-sqa@main
         with:
           provider: openai_compat
           model: gpt-4o-mini
@@ -160,7 +160,7 @@ In your target repository on GitHub, go to **Settings -> Secrets and variables -
 
 | Kind | Name | Example Value |
 | --- | --- | --- |
-| Variable | `PR_SQA_PACKAGE_SPEC` | `git+https://github.com/YOUR_ORG/pr-sqa.git@v0.1.0` |
+| Variable | `PR_SQA_PACKAGE_SPEC` | `git+https://github.com/antonvice/pr-sqa.git@v0.1.0` |
 | Variable | `PR_SQA_LLM_PROVIDER` | `openai_compat`, `anthropic`, `ollama`, or `mock` |
 | Variable | `PR_SQA_LLM_MODEL` | `gpt-4o-mini`, `claude-3-5-sonnet-latest`, or `qwen2.5-coder:14b` |
 | Variable | `PR_SQA_LLM_BASE_URL` | `https://api.openai.com/v1` or `http://internal-llm:11434/v1` |
