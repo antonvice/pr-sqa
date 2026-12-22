@@ -122,10 +122,15 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
           PR_SQA_LLM_PROVIDER: ${{ vars.PR_SQA_LLM_PROVIDER || 'mock' }}
           PR_SQA_LLM_MODEL: ${{ vars.PR_SQA_LLM_MODEL || 'hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M' }}
           PR_SQA_LLM_BASE_URL: ${{ vars.PR_SQA_LLM_BASE_URL || 'http://localhost:11434/v1' }}
           PR_SQA_LLM_API_KEY: ${{ secrets.PR_SQA_LLM_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           PR_SQA_RUNNER_MODE: ${{ vars.PR_SQA_RUNNER_MODE || 'local' }}
         run: |
           pr-sqa run \\
@@ -149,9 +154,13 @@ jobs:
           PR_NUMBER: ${{ github.event.issue.number }}
           PR_SQA_COMMENT_BODY: ${{ github.event.comment.body }}
           PR_SQA_LLM_PROVIDER: ${{ vars.PR_SQA_LLM_PROVIDER || 'mock' }}
-          PR_SQA_LLM_MODEL: ${{ vars.PR_SQA_LLM_MODEL || 'llama3.1:8b' }}
+          PR_SQA_LLM_MODEL: ${{ vars.PR_SQA_LLM_MODEL || 'hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M' }}
           PR_SQA_LLM_BASE_URL: ${{ vars.PR_SQA_LLM_BASE_URL || 'http://localhost:11434/v1' }}
           PR_SQA_LLM_API_KEY: ${{ secrets.PR_SQA_LLM_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           PR_SQA_RUNNER_MODE: ${{ vars.PR_SQA_RUNNER_MODE || 'local' }}
         run: |
           git fetch origin "refs/pull/${{ github.event.issue.number }}/head:pr-head"

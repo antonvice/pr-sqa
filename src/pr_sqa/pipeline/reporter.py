@@ -614,3 +614,25 @@ def publish_bitbucket_comment(markdown: str) -> bool:
         "Content-Type": "application/json",
     }
     return _send_comment_request(url, {"content": {"raw": markdown}}, headers, "Bitbucket PR")
+
+
+def publish_azure_devops_comment(markdown: str) -> bool:
+    """Post the PR SQA report comment thread on an Azure DevOps Pull Request."""
+    token = os.getenv("AZURE_DEVOPS_TOKEN") or os.getenv("SYSTEM_ACCESSTOKEN", "")
+    collection = os.getenv("SYSTEM_COLLECTIONURI", "").rstrip("/")
+    project = os.getenv("SYSTEM_TEAMPROJECT", "")
+    repo = os.getenv("BUILD_REPOSITORY_NAME", "")
+    pr_id = os.getenv("SYSTEM_PULLREQUEST_PULLREQUESTID", "")
+    if not (token and collection and project and repo and pr_id):
+        return False
+
+    url = f"{collection}/{project}/_apis/git/repositories/{repo}/pullRequests/{pr_id}/threads?api-version=7.1"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "comments": [{"parentCommentId": 0, "content": markdown, "commentType": 1}],
+        "status": 1,
+    }
+    return _send_comment_request(url, payload, headers, "Azure DevOps PR")

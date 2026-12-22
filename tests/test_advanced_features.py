@@ -8,7 +8,8 @@ from unittest.mock import MagicMock, patch
 
 from pr_sqa.cli import main as cli_main
 from pr_sqa.config import LLMConfig, PRSqaConfig, RunnerConfig, ReviewConfig, TestsConfig, load_config
-from pr_sqa.context.collector import _read_learnings
+from pr_sqa.context.collector import _read_learnings, resolve_linked_ticket
+from pr_sqa.context.contract_check import check_openapi_diff, check_proto_diff
 from pr_sqa.context.dependency_audit import parse_npm_audit_json, parse_pip_audit_json
 from pr_sqa.llm.provider import (
     AnthropicLLMProvider,
@@ -40,6 +41,7 @@ from pr_sqa.pipeline.reporter import (
     REPORT_MARKER,
     build_mermaid_call_graph,
     build_report,
+    publish_azure_devops_comment,
     publish_bitbucket_comment,
     publish_gitea_comment,
     publish_github_check_run,
@@ -520,6 +522,67 @@ class TestAdvancedFeatures(unittest.TestCase):
                 self.assertEqual(cli_main(["use", preset, "--repo", str(root)]), 0)
             toml_text = (root / "pr-sqa.toml").read_text(encoding="utf-8")
             self.assertIn("18080", toml_text)
+
+    def test_contract_checker_proto_and_openapi_breaking_changes(self) -> None:
+        base_proto = "message User {\n  string id = 1;\n  string name = 2;\n}\nservice Users { rpc Get(User) returns (User); }\n"
+        head_proto = "message User {\n  string id = 1;\n  string full_name = 2;\n}\nservice Users {}\n"
+        proto_findings = check_proto_diff("api/users.proto", base_proto, head_proto)
+        rules = {f.rule_id for f in proto_findings}
+        self.assertIn("CONTRACT-PROTO-BREAKING", rules)
+        self.assertEqual(len(proto_findings), 2)
+
+        base_spec = json.dumps({"paths": {"/v1/users": {"get": {}, "delete": {}}}})
+        head_spec = json.dumps({"paths": {"/v1/users": {"get": {}}}})
+        oa_findings = check_openapi_diff("openapi.json", base_spec, head_spec)
+        self.assertEqual(oa_findings[0].rule_id, "CONTRACT-OPENAPI-BREAKING")
+        self.assertEqual(oa_findings[0].severity, "blocking")
+
+        yaml_base = "openapi: 3.0.0\npaths:\n  /items:\n    get:\n      summary: list\n"
+        yaml_head = "openapi: 3.0.0\npaths:\n  /items:\n    get:\n      summary: list\n    post:\n      summary: create\n"
+        additive = check_openapi_diff("openapi.yaml", yaml_base, yaml_head)
+        self.assertEqual(additive[0].rule_id, "CONTRACT-API-CHANGED")
+        self.assertEqual(additive[0].severity, "advisory")
+
+    def test_auto_issue_fetch_and_azure_devops_publisher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-b", "feat/42-retry-logic"], cwd=root, check=True, capture_output=True)
+
+            class _Resp:
+                status = 200
+
+                def read(self) -> bytes:
+                    return json.dumps({"title": "Add exponential backoff", "body": "Retry 3 times."}).encode("utf-8")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return None
+
+            seen: list[str] = []
+
+            def _fake_urlopen(req, timeout=30):
+                seen.append(req.full_url)
+                return _Resp()
+
+            env = {
+                "GITHUB_TOKEN": "gh-tok",
+                "GITHUB_REPOSITORY": "antonvice/pr-sqa",
+                "AZURE_DEVOPS_TOKEN": "az-tok",
+                "SYSTEM_COLLECTIONURI": "https://dev.azure.com/org",
+                "SYSTEM_TEAMPROJECT": "proj",
+                "BUILD_REPOSITORY_NAME": "repo",
+                "SYSTEM_PULLREQUEST_PULLREQUESTID": "9",
+            }
+            with patch.dict(os.environ, env), patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                ticket = resolve_linked_ticket(root, ["abc123 fix: backoff (#42)"], "auto")
+                self.assertTrue(publish_azure_devops_comment("## report"))
+
+            self.assertIn("Issue #42: Add exponential backoff", ticket)
+            self.assertIn("Retry 3 times.", ticket)
+            self.assertTrue(any("/issues/42" in u for u in seen))
+            self.assertTrue(any("dev.azure.com/org/proj/_apis/git/repositories/repo/pullRequests/9/threads" in u for u in seen))
 
 
 if __name__ == "__main__":

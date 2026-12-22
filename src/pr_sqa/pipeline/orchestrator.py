@@ -16,6 +16,7 @@ from pr_sqa.models import ContextBundle, PRReport, PipelineTelemetry
 from pr_sqa.pipeline.analyzer import analyze_pr
 from pr_sqa.pipeline.reporter import (
     build_report,
+    publish_azure_devops_comment,
     publish_bitbucket_comment,
     publish_gitea_comment,
     publish_github_check_run,
@@ -84,6 +85,7 @@ def _publish_outputs(
     publish_gitlab_comment(report.markdown)
     publish_gitea_comment(report.markdown)
     publish_bitbucket_comment(report.markdown)
+    publish_azure_devops_comment(report.markdown)
     if cfg.review.post_inline_comments:
         publish_github_inline_comments(report, ctx.diff)
     if cfg.review.post_check_run:

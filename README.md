@@ -49,23 +49,23 @@ Imagine a careful robot QA helper that checks every code change before a senior 
 | --- | --- | --- |
 | **Execution Verification** | Static text review only | Runs unit, integration (Docker / Compose), and AI-synthesized tests & benchmarks |
 | **Diff Line Coverage %** | Not available | Measures exact added-line coverage (Python `trace`, Go `coverprofile`, JS/TS `lcov`) |
-| **Pre-AI Static & Dependency Audit** | LLM + third-party wrappers | Deterministic secret/AST scanner, complexity checks, & `pip-audit`/`npm audit` |
+| **Pre-AI Static, Contract & Audit** | LLM + third-party wrappers | Deterministic secret/AST scanner, complexity, `pip-audit`/`npm audit`, & OpenAPI/Protobuf breaking-contract checks |
 | **Existing-Test Edits** | Not supported | Proposes & shadow-verifies surgical patches to existing tests (`apply-edits`) |
 | **Call-Graph & Mermaid Diagram** | File graph (SaaS) | Cached Python/JS/TS/Go/Rust call graph + deterministic Mermaid `flowchart LR` + Walkthrough |
 | **Pre-Push Hook & Local Mode** | Cloud SaaS / IDE ext | Native `.git/hooks/pre-push` (`--interactive` apply) + offline Unsloth Qwen / Ollama / LM Studio + auto static fallback |
 | **Multi-Cloud & OSS Providers** | Cloud SaaS only | First-class Gemini (`gemini`), OpenAI (`openai`), TogetherAI (`togetherai`), Claude (`claude`), + local Unsloth/Ollama |
 | **Path Rules & Team Learnings** | `path_instructions` + SaaS learnings | `[[review.path_rules]]`, `[[runner.path_suites]]` monorepo tests, + git-tracked `pr-sqa-learnings.md` (`@pr-sqa remember ...`) |
-| **Inline Suggestions & Hosts** | Inline ```` ```suggestion ```` + PR comments | Inline ```` ```suggestion ````, Check Runs, SARIF 2.1.0, GitHub + GitLab + Gitea + Bitbucket + ticket `--ticket` checks |
+| **Inline Suggestions & Hosts** | Inline ```` ```suggestion ```` + PR comments | Inline ```` ```suggestion ````, Check Runs, SARIF 2.1.0, GitHub/GitLab/Gitea/Bitbucket/Azure DevOps + `#123` issue fetch |
 | **Model Eval Harness** | Proprietary | Built-in 10-scenario polyglot `pr-sqa eval` benchmark suite |
 
-## Roadmap (Remaining Extension Points)
+## Roadmap (Completed for v0.2.0 & Future Ideas)
 
-- [x] **Issue / Ticket Validation:** verify PR diffs satisfy linked ticket/issue acceptance criteria (`--ticket` / `--ticket-file` / `PR_TICKET_TEXT`)
-- [x] **Bitbucket & Gitea Publishers + Monorepo Suites:** native Bitbucket/Gitea adapters alongside GitHub/GitLab, plus `[[runner.path_suites]]`
+- [x] **Issue / Ticket Validation & Auto-Fetch:** manual `--ticket` / `PR_TICKET_TEXT` plus automatic `#123` GitHub issue fetch from commits, branch names, and `PR_BODY`
+- [x] **Bitbucket, Gitea & Azure DevOps Publishers + Monorepo Suites:** full multi-host PR adapters alongside GitHub/GitLab, plus `[[runner.path_suites]]`
+- [x] **OpenAPI & Protobuf Breaking-Contract Checker:** deterministic `CONTRACT-PROTO-BREAKING` & `CONTRACT-OPENAPI-BREAKING` schema diffing
 - [x] **Interactive Pre-Push Test Apply Prompt:** `pr-sqa hook-run --interactive` to accept verified patches interactively on push
 - [x] **Optional `tree-sitter` Extra + Cloud API Suite:** `pip install "pr-sqa[polyglot]"` + first-class `gemini`, `openai`, `togetherai`, and `claude` adapters
-- [ ] **Azure DevOps Publisher & Automatic GitHub Issue API Fetch:** native Azure Repos adapter and auto-fetching linked `#123` GitHub issues
-- [ ] **Cross-Repo Service Dependency Graph:** trace API/Protobuf/OpenAPI contract changes across separate service repositories
+- [ ] **Linear / Jira Native API Adapters:** auto-fetch ticket descriptions directly from Linear/Jira REST APIs alongside GitHub Issues
 
 ## Project Layout
 

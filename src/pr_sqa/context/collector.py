@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import subprocess
+import urllib.error
+import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from pr_sqa.config import ContextConfig
 from pr_sqa.context.call_graph import CallGraphIndex
+from pr_sqa.context.contract_check import run_contract_checks
 from pr_sqa.context.dependency_audit import run_dependency_audit
 from pr_sqa.context.diff_parser import collect_git_diff
 from pr_sqa.context.static_checks import assess_pr_risk, run_static_checks
@@ -54,6 +60,7 @@ def collect_context(
 
     def _get_static() -> list:
         res = run_static_checks(repo_root, diff) if cfg.enable_static_checks else []
+        res.extend(run_contract_checks(repo_root, base_ref, head_ref, diff))
         if cfg.enable_dependency_audit and dependency_changes:
             try:
                 res.extend(run_dependency_audit(repo_root, dependency_changes))
@@ -89,6 +96,7 @@ def collect_context(
 
     risk = assess_pr_risk(diff, call_graph, static_findings, dependency_changes=dependency_changes)
     pr_intent = infer_pr_intent(diff, recent_commits)
+    ticket_summary = resolve_linked_ticket(repo_root, recent_commits, cfg.ticket_text)
 
     return ContextBundle(
         diff=diff,
@@ -103,7 +111,65 @@ def collect_context(
         risk=risk,
         pr_intent=pr_intent,
         learnings=learnings,
+        ticket_summary=ticket_summary,
     )
+
+
+_ISSUE_HASH_RE = re.compile(r"#(\d+)")
+_BRANCH_ISSUE_RE = re.compile(r"(?:^|[/\-_])(\d{1,6})(?:[\-_]|$)")
+
+
+def resolve_linked_ticket(repo_root: Path, recent_commits: list[str], explicit_ticket: str = "") -> str:
+    """Resolve acceptance criteria from explicit ticket text or linked `#123` GitHub issues."""
+    if explicit_ticket and explicit_ticket.strip().lower() != "auto":
+        return explicit_ticket.strip()
+
+    issue_nums: list[str] = []
+    sources = list(recent_commits[:5])
+    if os.getenv("PR_BODY"):
+        sources.append(os.getenv("PR_BODY", ""))
+    for src in sources:
+        for num in _ISSUE_HASH_RE.findall(src):
+            if num not in issue_nums:
+                issue_nums.append(num)
+
+    branch_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if branch_proc.returncode == 0:
+        for num in _BRANCH_ISSUE_RE.findall(branch_proc.stdout.strip()):
+            if num not in issue_nums:
+                issue_nums.append(num)
+
+    if not issue_nums:
+        return ""
+
+    token = os.getenv("GITHUB_TOKEN", "")
+    repo = os.getenv("GITHUB_REPOSITORY", "")
+    if not (token and repo):
+        return f"Linked issue references: {', '.join('#' + n for n in issue_nums[:3])}"
+
+    fetched: list[str] = []
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    for num in issue_nums[:2]:
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo}/issues/{num}", headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            title = str(data.get("title", "")).strip()
+            body = str(data.get("body", "") or "").strip()[:700]
+            if title:
+                fetched.append(f"Issue #{num}: {title}\n{body}".strip())
+        except (urllib.error.URLError, json.JSONDecodeError, OSError):
+            continue
+    return "\n\n".join(fetched) if fetched else f"Linked issue references: {', '.join('#' + n for n in issue_nums[:3])}"
 
 
 def _read_learnings(repo_root: Path, learnings_path: str) -> list[str]:
