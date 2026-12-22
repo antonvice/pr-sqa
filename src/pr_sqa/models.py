@@ -49,6 +49,13 @@ class PathRule:
 
 
 @dataclass(slots=True)
+class PathSuiteRule:
+    pattern: str
+    command: str
+    name: str = ""
+
+
+@dataclass(slots=True)
 class Finding:
     category: Literal["validity", "security", "conciseness", "optimization", "necessity"]
     severity: Literal["blocking", "advisory"]
@@ -85,6 +92,7 @@ class ContextBundle:
     risk: RiskAssessment | None = None
     pr_intent: str = "mixed"
     learnings: list[str] = field(default_factory=list)
+    ticket_summary: str = ""
 
 
 @dataclass(slots=True)

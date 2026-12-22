@@ -560,3 +560,57 @@ def _find_existing_comment_id(list_url: str, headers: dict[str, str]) -> int | N
             if isinstance(cid, int):
                 return cid
     return None
+
+
+def _send_comment_request(url: str, payload: dict, headers: dict[str, str], label: str, method: str = "POST") -> bool:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        exc.close()
+        print(f"Warning: failed to publish {label} comment ({exc.code}): {detail}", file=sys.stderr)
+        return False
+
+
+def publish_gitea_comment(markdown: str, upsert: bool = True) -> bool:
+    """Post or upsert the PR SQA report comment on a Gitea / Forgejo Pull Request."""
+    token = os.getenv("GITEA_TOKEN", "")
+    api_base = os.getenv("GITEA_API_URL", "https://gitea.com/api/v1").rstrip("/")
+    repo = os.getenv("GITEA_REPOSITORY") or os.getenv("GITHUB_REPOSITORY", "")
+    pr_number = os.getenv("PR_NUMBER") or os.getenv("GITEA_PR_NUMBER", "")
+    if not (token and repo and pr_number):
+        return False
+
+    headers = {
+        "Authorization": f"token {token}",
+        "Content-Type": "application/json",
+    }
+    base_url = f"{api_base}/repos/{repo}/issues/{pr_number}/comments"
+    existing_id = _find_existing_comment_id(base_url, headers) if upsert else None
+    target_url = f"{api_base}/repos/{repo}/issues/comments/{existing_id}" if existing_id is not None else base_url
+    method = "PATCH" if existing_id is not None else "POST"
+    return _send_comment_request(target_url, {"body": markdown}, headers, "Gitea PR", method=method)
+
+
+def publish_bitbucket_comment(markdown: str) -> bool:
+    """Post the PR SQA report comment on a Bitbucket Cloud Pull Request."""
+    token = os.getenv("BITBUCKET_TOKEN", "")
+    workspace = os.getenv("BITBUCKET_WORKSPACE", "")
+    repo_slug = os.getenv("BITBUCKET_REPO_SLUG", "")
+    pr_id = os.getenv("BITBUCKET_PR_ID") or os.getenv("PR_NUMBER", "")
+    if not (token and workspace and repo_slug and pr_id):
+        return False
+
+    url = f"https://api.bitbucket.org/2.0/repositories/{workspace}/{repo_slug}/pullrequests/{pr_id}/comments"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    return _send_comment_request(url, {"content": {"raw": markdown}}, headers, "Bitbucket PR")

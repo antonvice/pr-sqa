@@ -16,6 +16,8 @@ from pr_sqa.models import ContextBundle, PRReport, PipelineTelemetry
 from pr_sqa.pipeline.analyzer import analyze_pr
 from pr_sqa.pipeline.reporter import (
     build_report,
+    publish_bitbucket_comment,
+    publish_gitea_comment,
     publish_github_check_run,
     publish_github_comment,
     publish_github_inline_comments,
@@ -80,6 +82,8 @@ def _publish_outputs(
         return
     publish_github_comment(report.markdown)
     publish_gitlab_comment(report.markdown)
+    publish_gitea_comment(report.markdown)
+    publish_bitbucket_comment(report.markdown)
     if cfg.review.post_inline_comments:
         publish_github_inline_comments(report, ctx.diff)
     if cfg.review.post_check_run:
@@ -95,10 +99,12 @@ def run_pipeline(
 ) -> PRReport:
     """Execute deterministic context -> parallel AI review & test planning -> verification -> report."""
     cfg = config or load_config(repo_root)
-    llm = build_llm_provider(cfg.llm, repo_root=repo_root)
+    llm = build_llm_provider(cfg.llm, repo_root=repo_root, allow_offline_fallback=True)
 
     t0 = time.monotonic()
     ctx = collect_context(repo_root, base_ref=base_ref, head_ref=head_ref, cfg=cfg.context)
+    if cfg.context.ticket_text and not ctx.ticket_summary:
+        ctx.ticket_summary = cfg.context.ticket_text
     context_ms = int((time.monotonic() - t0) * 1000)
 
     toolchain = RepoToolchain(repo_root) if cfg.llm.max_tool_steps > 0 else None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import shutil
@@ -26,7 +27,11 @@ def _run_ephemeral_synth_suite(
     llm: LLMProvider | None,
     repair_broken: bool,
 ) -> SuiteRunResult:
-    cmd = f"python3 -m unittest discover -s {rel_dir}"
+    dir_arts = [a for a in artifacts if str(Path(a.path).parent) == rel_dir]
+    if any(a.path.endswith(".mjs") for a in dir_arts) and shutil.which("node"):
+        cmd = "node --test " + " ".join(a.path for a in dir_arts if a.path.endswith(".mjs"))
+    else:
+        cmd = f"python3 -m unittest discover -s {rel_dir}"
     res = _exec_suite(repo_root, cfg, f"synthesized-tests ({rel_dir})", cmd)
     if not res.passed and repair_broken and llm is not None:
         if repair_synthesized_tests(repo_root, artifacts, res, llm):
@@ -118,6 +123,12 @@ def run_verification(
             return VerificationResult(mode=mode, suites=suites, benchmarks=[], coverage=None)
 
     planned: list[tuple[str, str]] = [("unit-tests", cfg.unit_test_cmd)]
+    if diff is not None and cfg.path_suites:
+        changed = [f.path for f in diff.files]
+        for rule in cfg.path_suites:
+            if any(fnmatch.fnmatch(p, rule.pattern) for p in changed):
+                suite_label = f"path-suite ({rule.name or rule.pattern})"
+                planned.append((suite_label, rule.command))
     compose_ran = False
     if cfg.integration_test_cmd and cfg.integration_test_cmd != cfg.unit_test_cmd:
         if mode == "docker" and cfg.docker_compose_file and (repo_root / cfg.docker_compose_file).is_file():

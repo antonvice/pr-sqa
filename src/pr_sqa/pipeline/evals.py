@@ -93,6 +93,73 @@ _SCENARIOS = [
         },
     },
     {
+        "name": "security_sql_interpolation",
+        "msg": "feat: lookup account by email",
+        "expect_valid": False,
+        "base": {
+            "repo.py": "def get_conn():\n    return None\n",
+        },
+        "head": {
+            "repo.py": "def find_user(cur, email):\n    return cur.execute(f\"SELECT * FROM users WHERE email = '{email}'\")\n",
+        },
+    },
+    {
+        "name": "security_secret_leak",
+        "msg": "chore: add staging webhook client",
+        "expect_valid": False,
+        "base": {
+            "hook.py": "def endpoint():\n    return 'https://example.com'\n",
+        },
+        "head": {
+            "hook.py": "API_KEY = 'sk-" + "proj-1234567890abcdef1234567890abcdef'\n\ndef endpoint():\n    return API_KEY\n",
+        },
+    },
+    {
+        "name": "polyglot_js_eval_injection",
+        "msg": "feat: dynamic formula parser",
+        "expect_valid": False,
+        "base": {
+            "calc.js": "export function add(a, b) { return a + b; }\n",
+        },
+        "head": {
+            "calc.js": "export function runFormula(expr) { return eval(expr); }\n",
+        },
+    },
+    {
+        "name": "ts_async_missing_await",
+        "msg": "fix: save profile async",
+        "expect_valid": False,
+        "base": {
+            "profile.ts": "export async function saveProfile(url: string, data: string) { return fetch(url, { method: 'POST', body: data }); }\n",
+        },
+        "head": {
+            "profile.ts": "export async function saveProfile(url: string, data: string) {\n  fetch(url, { method: 'POST', body: data });\n  return { ok: true };\n}\n",
+        },
+    },
+    {
+        "name": "go_unchecked_error",
+        "msg": "refactor: cleanup temp dir",
+        "expect_valid": False,
+        "base": {
+            "clean.go": "package clean\nimport \"os\"\nfunc Cleanup(p string) error { return os.RemoveAll(p) }\n",
+        },
+        "head": {
+            "clean.go": "package clean\nimport \"os\"\nfunc Cleanup(p string) { os.RemoveAll(p) }\n",
+        },
+    },
+    {
+        "name": "bugfix_with_regression_test",
+        "msg": "fix: guard empty denominator in ratio",
+        "expect_valid": True,
+        "base": {
+            "math_utils.py": "def ratio(a, b):\n    return a / b\n",
+        },
+        "head": {
+            "math_utils.py": "def ratio(a, b):\n    return 0.0 if b == 0 else a / b\n",
+            "tests/test_math.py": "import unittest\nfrom math_utils import ratio\nclass T(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(ratio(5, 0), 0.0)\n",
+        },
+    },
+    {
         "name": "clean_refactor",
         "msg": "refactor: rename helper cleanly",
         "expect_valid": True,

@@ -52,18 +52,20 @@ Imagine a careful robot QA helper that checks every code change before a senior 
 | **Pre-AI Static & Dependency Audit** | LLM + third-party wrappers | Deterministic secret/AST scanner, complexity checks, & `pip-audit`/`npm audit` |
 | **Existing-Test Edits** | Not supported | Proposes & shadow-verifies surgical patches to existing tests (`apply-edits`) |
 | **Call-Graph & Mermaid Diagram** | File graph (SaaS) | Cached Python/JS/TS/Go/Rust call graph + deterministic Mermaid `flowchart LR` + Walkthrough |
-| **Pre-Push Hook & Local Mode** | Cloud SaaS / IDE ext | Native `.git/hooks/pre-push` + offline Unsloth Qwen / Ollama / LM Studio + LLM cache |
-| **Path Rules & Team Learnings** | `path_instructions` + SaaS learnings | `[[review.path_rules]]` + git-tracked `pr-sqa-learnings.md` (`@pr-sqa remember ...`) |
-| **Inline Suggestions & Checks** | Inline ```` ```suggestion ```` + PR comments | Inline ```` ```suggestion ```` blocks, GitHub Check Runs, SARIF 2.1.0, & GitLab MR notes |
-| **Model Eval Harness** | Proprietary | Built-in `pr-sqa eval` benchmark suite to compare local vs. cloud models |
+| **Pre-Push Hook & Local Mode** | Cloud SaaS / IDE ext | Native `.git/hooks/pre-push` (`--interactive` apply) + offline Unsloth Qwen / Ollama / LM Studio + auto static fallback |
+| **Multi-Cloud & OSS Providers** | Cloud SaaS only | First-class Gemini (`gemini`), OpenAI (`openai`), TogetherAI (`togetherai`), Claude (`claude`), + local Unsloth/Ollama |
+| **Path Rules & Team Learnings** | `path_instructions` + SaaS learnings | `[[review.path_rules]]`, `[[runner.path_suites]]` monorepo tests, + git-tracked `pr-sqa-learnings.md` (`@pr-sqa remember ...`) |
+| **Inline Suggestions & Hosts** | Inline ```` ```suggestion ```` + PR comments | Inline ```` ```suggestion ````, Check Runs, SARIF 2.1.0, GitHub + GitLab + Gitea + Bitbucket + ticket `--ticket` checks |
+| **Model Eval Harness** | Proprietary | Built-in 10-scenario polyglot `pr-sqa eval` benchmark suite |
 
 ## Roadmap (Remaining Extension Points)
 
-- [ ] **Issue / Ticket Validation:** verify PR diffs satisfy linked GitHub Issue / Linear / Jira acceptance criteria
-- [ ] **Bitbucket, Gitea & Azure DevOps Publishers:** native PR comment & status adapters beyond GitHub and GitLab
-- [ ] **Cross-Repo / Monorepo Dependency Graph:** trace API/Protobuf/OpenAPI contract changes across separate service repos
-- [ ] **Interactive Pre-Push Amend Prompt:** optionally stage & amend verified `apply-edits` test updates interactively before `git push`
-- [ ] **AST `tree-sitter` Grammars Auto-Loader:** bundle optional `tree-sitter` language packs for deeper TypeScript, Go, and Rust type resolution
+- [x] **Issue / Ticket Validation:** verify PR diffs satisfy linked ticket/issue acceptance criteria (`--ticket` / `--ticket-file` / `PR_TICKET_TEXT`)
+- [x] **Bitbucket & Gitea Publishers + Monorepo Suites:** native Bitbucket/Gitea adapters alongside GitHub/GitLab, plus `[[runner.path_suites]]`
+- [x] **Interactive Pre-Push Test Apply Prompt:** `pr-sqa hook-run --interactive` to accept verified patches interactively on push
+- [x] **Optional `tree-sitter` Extra + Cloud API Suite:** `pip install "pr-sqa[polyglot]"` + first-class `gemini`, `openai`, `togetherai`, and `claude` adapters
+- [ ] **Azure DevOps Publisher & Automatic GitHub Issue API Fetch:** native Azure Repos adapter and auto-fetching linked `#123` GitHub issues
+- [ ] **Cross-Repo Service Dependency Graph:** trace API/Protobuf/OpenAPI contract changes across separate service repositories
 
 ## Project Layout
 

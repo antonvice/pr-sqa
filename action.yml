@@ -11,7 +11,7 @@ inputs:
     required: false
     default: "${{ github.event.pull_request.head.sha }}"
   provider:
-    description: "LLM provider (mock, openai_compat, ollama, anthropic)"
+    description: "LLM provider (mock, openai, gemini, togetherai, claude, anthropic, openai_compat, ollama)"
     required: false
     default: "mock"
   model:

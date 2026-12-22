@@ -24,6 +24,7 @@ Review Rubric (evaluate all 5 criteria using concrete evidence from the diff, ca
 
 Rules:
 - Follow `team_learnings` and `matched_path_rules` when provided.
+- If `ticket_acceptance_criteria` is provided, verify the PR satisfies the ticket scope and flag missing acceptance criteria or unrelated changes.
 - Do NOT repeat items already listed in `already_detected_static`.
 - Never guess what a caller or test file does if unsure: call `get_symbol_definition`, `get_callers_and_tests`, `read_file_lines`, or `search_repo` first.
 - Only mark `severity = "blocking"` when you have `confidence = "high"` evidence of a real correctness bug, broken caller contract, or exploitable security issue.
@@ -91,6 +92,7 @@ def _build_budgeted_payload_dict(
 ) -> dict:
     payload: dict = {
         "pr_intent_hint": ctx.pr_intent,
+        "ticket_acceptance_criteria": ctx.ticket_summary[:2000] if ctx.ticket_summary else "",
         "custom_team_rules": review_cfg.custom_instructions,
         "team_learnings": ctx.learnings,
         "matched_path_rules": _match_path_rules(ctx, review_cfg.path_rules),

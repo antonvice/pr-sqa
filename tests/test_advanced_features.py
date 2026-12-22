@@ -6,16 +6,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from pr_sqa.cli import main as cli_main
 from pr_sqa.config import LLMConfig, PRSqaConfig, RunnerConfig, ReviewConfig, TestsConfig, load_config
 from pr_sqa.context.collector import _read_learnings
 from pr_sqa.context.dependency_audit import parse_npm_audit_json, parse_pip_audit_json
 from pr_sqa.llm.provider import (
+    AnthropicLLMProvider,
+    GeminiLLMProvider,
     OpenAICompatLLMProvider,
     TrackedFallbackLLMProvider,
+    build_llm_provider,
     extract_json_object,
 )
-from pr_sqa.pipeline.orchestrator import _is_local_llm
-from pr_sqa.pipeline.runner import _local_env, run_verification
 from pr_sqa.models import (
     AnalysisResult,
     CallGraphImpact,
@@ -23,6 +25,7 @@ from pr_sqa.models import (
     DiffBundle,
     FileDiff,
     Finding,
+    PathSuiteRule,
     VerificationResult,
 )
 from pr_sqa.pipeline.analyzer import analyze_pr
@@ -32,17 +35,20 @@ from pr_sqa.pipeline.coverage_tracker import (
     parse_lcov_hits,
 )
 from pr_sqa.pipeline.evals import format_eval_markdown, run_eval_suite
+from pr_sqa.pipeline.orchestrator import _is_local_llm
 from pr_sqa.pipeline.reporter import (
     REPORT_MARKER,
     build_mermaid_call_graph,
     build_report,
+    publish_bitbucket_comment,
+    publish_gitea_comment,
     publish_github_check_run,
     publish_github_inline_comments,
     publish_gitlab_comment,
 )
 from pr_sqa.pipeline.responder import handle_pr_reply
-from pr_sqa.pipeline.runner import run_verification
-from pr_sqa.pipeline.test_synth import plan_and_synthesize_tests
+from pr_sqa.pipeline.runner import _local_env, run_verification
+from pr_sqa.pipeline.test_synth import _extract_ast_signature_cards, plan_and_synthesize_tests
 
 
 class _CountingLLM:
@@ -297,8 +303,8 @@ class TestAdvancedFeatures(unittest.TestCase):
         cfg = PRSqaConfig(llm=LLMConfig(provider="mock", max_tool_steps=0))
         with tempfile.TemporaryDirectory() as tmp:
             report = run_eval_suite(Path(tmp), config=cfg)
-        self.assertEqual(report.total, 4)
-        self.assertGreaterEqual(report.passed, 2)
+        self.assertEqual(report.total, 10)
+        self.assertGreaterEqual(report.passed, 5)
         md = format_eval_markdown(report)
         self.assertIn("pr-sqa Eval Benchmark", md)
 
@@ -358,6 +364,162 @@ class TestAdvancedFeatures(unittest.TestCase):
         self.assertEqual(pragmatic.verdict, "PASS")
         strict = build_report(ctx, analysis, [], verif, ReviewConfig(block_on_synthesized_test_failure=True))
         self.assertEqual(strict.verdict, "CHANGES_REQUESTED")
+
+    def test_cloud_providers_gemini_openai_togetherai_claude_and_env_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "g-key", "PR_SQA_LLM_PROVIDER": "gemini"}, clear=False):
+                cfg_g = load_config(root)
+                self.assertEqual(cfg_g.llm.api_key, "g-key")
+                self.assertIn("generativelanguage.googleapis.com", cfg_g.llm.base_url)
+            with patch.dict(os.environ, {"TOGETHER_API_KEY": "t-key", "PR_SQA_LLM_PROVIDER": "togetherai"}, clear=False):
+                cfg_t = load_config(root)
+                self.assertEqual(cfg_t.llm.api_key, "t-key")
+                self.assertIn("api.together.xyz", cfg_t.llm.base_url)
+            with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "a-key", "PR_SQA_LLM_PROVIDER": "claude"}, clear=False):
+                cfg_c = load_config(root)
+                self.assertEqual(cfg_c.llm.api_key, "a-key")
+                self.assertIn("api.anthropic.com", cfg_c.llm.base_url)
+
+        seen: list[str] = []
+
+        def _fake_url(req, timeout=60):
+            url = req.full_url
+            seen.append(url)
+            if ":generateContent" in url:
+                body = {"candidates": [{"content": {"parts": [{"text": '{"valid": true}'}]}}], "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3}}
+            elif "/messages" in url:
+                body = {"content": [{"type": "text", "text": '{"valid": true}'}], "usage": {"input_tokens": 7, "output_tokens": 2}}
+            else:
+                body = {"choices": [{"message": {"content": '{"valid": true}'}}], "usage": {"prompt_tokens": 4, "completion_tokens": 1}}
+
+            class _Resp:
+                def read(self) -> bytes:
+                    return json.dumps(body).encode("utf-8")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return None
+
+            return _Resp()
+
+        with patch("urllib.request.urlopen", side_effect=_fake_url):
+            self.assertEqual(GeminiLLMProvider(LLMConfig(provider="gemini", model="gemini-2.5-flash", api_key="gk")).complete_json("s", "u"), {"valid": True})
+            self.assertEqual(OpenAICompatLLMProvider(LLMConfig(provider="togetherai", model="Qwen/Qwen2.5-Coder-32B-Instruct", api_key="tk")).complete_json("s", "u"), {"valid": True})
+            self.assertEqual(AnthropicLLMProvider(LLMConfig(provider="claude", model="claude-sonnet-4-20250514", api_key="ak")).complete_json("s", "u"), {"valid": True})
+
+        self.assertTrue(any(":generateContent" in u for u in seen))
+        self.assertTrue(any("api.together.xyz" in u for u in seen))
+        self.assertTrue(any("api.anthropic.com" in u for u in seen))
+
+    def test_offline_static_fallback_and_auth_error_propagation(self) -> None:
+        import urllib.error
+
+        cfg = LLMConfig(provider="ollama", model="qwen", fallback_on_unreachable=True, max_retries=0)
+        provider = build_llm_provider(cfg, allow_offline_fallback=True)
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("connection refused")):
+            res = provider.complete_json("sys", '{"changed_files": []}')
+        self.assertTrue(res["valid"])
+        self.assertTrue(provider.stats.fallback_used)
+        self.assertEqual(provider.stats.model_used, "deterministic:offline-static")
+
+        err_401 = urllib.error.HTTPError("https://api.openai.com/v1/chat/completions", 401, "Unauthorized", {}, None)
+        strict_prov = build_llm_provider(LLMConfig(provider="openai", model="gpt-4o-mini", fallback_on_unreachable=True, max_retries=0), allow_offline_fallback=True)
+        with patch("urllib.request.urlopen", side_effect=err_401):
+            with self.assertRaises(RuntimeError):
+                strict_prov.complete_json("sys", "{}")
+
+    def test_ast_signature_cards_and_skip_synth_if_tested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cfg.py").write_text("class Item:\n    count: int = 1\ndef build(x: int) -> int:\n    return x\n", encoding="utf-8")
+            (root / "test_cfg.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n", encoding="utf-8")
+            ctx = ContextBundle(
+                diff=DiffBundle("a", "b", files=[FileDiff("cfg.py", "modified", 2, 0), FileDiff("test_cfg.py", "modified", 2, 0)]),
+                call_graph=CallGraphImpact(),
+            )
+            cards = _extract_ast_signature_cards(root, ctx)
+            self.assertIn("cfg.py", cards)
+            self.assertTrue(any("class Item(fields=['count']" in s for s in cards["cfg.py"]))
+            outcome = plan_and_synthesize_tests(
+                root,
+                ctx=ctx,
+                llm=build_llm_provider(LLMConfig(provider="mock")),
+                cfg=TestsConfig(skip_synth_if_tested=True),
+            )
+            self.assertEqual(outcome.artifacts, [])
+
+    def test_monorepo_path_suites_ticket_scope_and_gitea_bitbucket_publishers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = RunnerConfig(
+                mode="local",
+                unit_test_cmd="python3 -c 'print(1)'",
+                integration_test_cmd="python3 -c 'print(1)'",
+                measure_diff_coverage=False,
+                path_suites=[PathSuiteRule(pattern="frontend/**", command="python3 -c 'print(2)'", name="fe")],
+            )
+            diff = DiffBundle("a", "b", files=[FileDiff("frontend/app.ts", "modified", 1, 0)])
+            res = run_verification(root, cfg, artifacts=[], diff=diff)
+            self.assertTrue(any(s.name == "path-suite (fe)" and s.passed for s in res.suites))
+
+        captured: list[str] = []
+
+        class _CapLLM:
+            def complete_json(self, s, u):
+                captured.append(u)
+                return {"valid": True, "summary": "ok", "findings": []}
+
+        ctx = ContextBundle(
+            diff=DiffBundle("a", "b", files=[FileDiff("app.py", "modified", 1, 0)]),
+            call_graph=CallGraphImpact(),
+            ticket_summary="PROJ-1: Add retry backoff",
+        )
+        analyze_pr(ctx, _CapLLM(), ReviewConfig())
+        self.assertIn("PROJ-1: Add retry backoff", captured[0])
+
+        seen_urls: list[str] = []
+
+        class _OkResp:
+            status = 201
+
+            def read(self) -> bytes:
+                return b"[]"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return None
+
+        def _fake_pub(req, timeout=30):
+            seen_urls.append(req.full_url)
+            return _OkResp()
+
+        env = {
+            "GITEA_TOKEN": "gt",
+            "GITEA_REPOSITORY": "org/repo",
+            "PR_NUMBER": "4",
+            "BITBUCKET_TOKEN": "bt",
+            "BITBUCKET_WORKSPACE": "ws",
+            "BITBUCKET_REPO_SLUG": "slug",
+            "BITBUCKET_PR_ID": "7",
+        }
+        with patch.dict(os.environ, env), patch("urllib.request.urlopen", side_effect=_fake_pub):
+            self.assertTrue(publish_gitea_comment("report"))
+            self.assertTrue(publish_bitbucket_comment("report"))
+        self.assertTrue(any("gitea.com" in u for u in seen_urls))
+        self.assertTrue(any("api.bitbucket.org" in u for u in seen_urls))
+
+    def test_cli_presets_cloud_and_unsloth_llama(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for preset in ("gemini", "togetherai", "claude", "unsloth-llama"):
+                self.assertEqual(cli_main(["use", preset, "--repo", str(root)]), 0)
+            toml_text = (root / "pr-sqa.toml").read_text(encoding="utf-8")
+            self.assertIn("18080", toml_text)
 
 
 if __name__ == "__main__":

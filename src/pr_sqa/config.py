@@ -7,7 +7,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from pr_sqa.models import PathRule
+from pr_sqa.models import PathRule, PathSuiteRule
 
 DEFAULT_IGNORE_PATHS = [
     "*.lock",
@@ -40,6 +40,7 @@ class LLMConfig:
     fallback_model: str = ""
     fallback_base_url: str = ""
     fallback_api_key: str = ""
+    fallback_on_unreachable: bool = False
 
 
 @dataclass(slots=True)
@@ -55,6 +56,7 @@ class ContextConfig:
     enable_dependency_audit: bool = True
     learnings_path: str = "pr-sqa-learnings.md"
     token_budget_chars: int = 24000
+    ticket_text: str = ""
 
 
 @dataclass(slots=True)
@@ -64,6 +66,7 @@ class TestsConfig:
     repair_broken_synthesized: bool = True
     apply_test_edits: bool = False
     verify_proposed_edits: bool = True
+    skip_synth_if_tested: bool = False
     persistence_mode: str = "auto"
     complexity_threshold_lines: int = 80
     ephemeral_dir: str = ".pr-sqa/generated_tests"
@@ -90,6 +93,7 @@ class RunnerConfig:
     measure_diff_coverage: bool = True
     benchmark_baseline_path: str = ".pr-sqa/baselines/benchmarks.json"
     benchmark_regression_pct: float = 35.0
+    path_suites: list[PathSuiteRule] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -116,17 +120,53 @@ class PRSqaConfig:
     review: ReviewConfig = field(default_factory=ReviewConfig)
 
 
+_PROVIDER_KEY_ENV_MAP: dict[str, tuple[str, ...]] = {
+    "openai": ("OPENAI_API_KEY",),
+    "openai_compat": ("OPENAI_API_KEY",),
+    "together": ("TOGETHER_API_KEY",),
+    "togetherai": ("TOGETHER_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "claude": ("ANTHROPIC_API_KEY",),
+}
+
+_PROVIDER_DEFAULT_URLS: dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "together": "https://api.together.xyz/v1",
+    "togetherai": "https://api.together.xyz/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "anthropic": "https://api.anthropic.com/v1",
+    "claude": "https://api.anthropic.com/v1",
+}
+
+
+def _resolve_api_key(provider: str, explicit_key: str) -> str:
+    if explicit_key:
+        return explicit_key
+    for env_name in _PROVIDER_KEY_ENV_MAP.get(provider.lower(), ()):
+        val = os.getenv(env_name, "")
+        if val:
+            return val
+    return ""
+
+
 def _load_llm_config(llm_raw: dict) -> LLMConfig:
     provider = os.getenv("PR_SQA_LLM_PROVIDER") or llm_raw.get("provider", "mock")
-    base_url = os.getenv("PR_SQA_LLM_BASE_URL") or llm_raw.get("base_url", "http://localhost:11434/v1")
-    is_local_http = str(provider).lower() != "mock" and ("localhost" in base_url or "127.0.0.1" in base_url)
-    compact_default = str(provider).lower() in {"ollama", "lmstudio"} or is_local_http
+    prov_lower = str(provider).lower()
+    raw_url = os.getenv("PR_SQA_LLM_BASE_URL") or llm_raw.get("base_url", "")
+    if not raw_url or (raw_url == "http://localhost:11434/v1" and prov_lower in _PROVIDER_DEFAULT_URLS):
+        base_url = _PROVIDER_DEFAULT_URLS.get(prov_lower, "http://localhost:11434/v1")
+    else:
+        base_url = raw_url
+    is_local_http = prov_lower != "mock" and ("localhost" in base_url or "127.0.0.1" in base_url)
+    compact_default = prov_lower in {"ollama", "lmstudio"} or is_local_http
     max_tokens_env = os.getenv("PR_SQA_LLM_MAX_TOKENS")
+    explicit_key = os.getenv("PR_SQA_LLM_API_KEY") or llm_raw.get("api_key", "")
     return LLMConfig(
         provider=provider,
         model=os.getenv("PR_SQA_LLM_MODEL") or llm_raw.get("model", "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"),
         base_url=base_url,
-        api_key=os.getenv("PR_SQA_LLM_API_KEY") or llm_raw.get("api_key", ""),
+        api_key=_resolve_api_key(prov_lower, str(explicit_key)),
         temperature=float(llm_raw.get("temperature", 0.1)),
         max_tokens=int(max_tokens_env) if max_tokens_env else int(llm_raw.get("max_tokens", 1600)),
         timeout_seconds=int(llm_raw.get("timeout_seconds", 180)),
@@ -139,10 +179,21 @@ def _load_llm_config(llm_raw: dict) -> LLMConfig:
         fallback_model=os.getenv("PR_SQA_LLM_FALLBACK_MODEL") or llm_raw.get("fallback_model", ""),
         fallback_base_url=os.getenv("PR_SQA_LLM_FALLBACK_BASE_URL") or llm_raw.get("fallback_base_url", ""),
         fallback_api_key=os.getenv("PR_SQA_LLM_FALLBACK_API_KEY") or llm_raw.get("fallback_api_key", ""),
+        fallback_on_unreachable=bool(llm_raw.get("fallback_on_unreachable", False)),
     )
 
 
 def _load_runner_config(runner_raw: dict) -> RunnerConfig:
+    raw_suites = runner_raw.get("path_suites", [])
+    path_suites = [
+        PathSuiteRule(
+            pattern=str(s.get("pattern", "*")),
+            command=str(s.get("command", "")),
+            name=str(s.get("name", "")),
+        )
+        for s in raw_suites
+        if isinstance(s, dict) and s.get("pattern") and s.get("command")
+    ]
     return RunnerConfig(
         mode=os.getenv("PR_SQA_RUNNER_MODE") or str(runner_raw.get("mode", "local")),
         docker_image=str(runner_raw.get("docker_image", "pr-sqa-runner:latest")),
@@ -166,6 +217,7 @@ def _load_runner_config(runner_raw: dict) -> RunnerConfig:
             runner_raw.get("benchmark_baseline_path", ".pr-sqa/baselines/benchmarks.json")
         ),
         benchmark_regression_pct=float(runner_raw.get("benchmark_regression_pct", 35.0)),
+        path_suites=path_suites,
     )
 
 
@@ -229,6 +281,7 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         enable_dependency_audit=bool(ctx_raw.get("enable_dependency_audit", True)),
         learnings_path=str(ctx_raw.get("learnings_path", "pr-sqa-learnings.md")),
         token_budget_chars=int(ctx_raw.get("token_budget_chars", 24000)),
+        ticket_text=os.getenv("PR_TICKET_TEXT") or str(ctx_raw.get("ticket_text", "")),
     )
 
     tests = TestsConfig(
@@ -237,6 +290,7 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         repair_broken_synthesized=bool(tests_raw.get("repair_broken_synthesized", True)),
         apply_test_edits=bool(tests_raw.get("apply_test_edits", False)),
         verify_proposed_edits=bool(tests_raw.get("verify_proposed_edits", True)),
+        skip_synth_if_tested=bool(tests_raw.get("skip_synth_if_tested", False)),
         persistence_mode=str(tests_raw.get("persistence_mode", "auto")),
         complexity_threshold_lines=int(tests_raw.get("complexity_threshold_lines", 80)),
         ephemeral_dir=str(tests_raw.get("ephemeral_dir", ".pr-sqa/generated_tests")),

@@ -225,6 +225,45 @@ def _excerpt_around_changes(text: str, added_lines: list[int], max_chars: int = 
     return "\n".join(out)[:max_chars]
 
 
+def _extract_ast_signature_cards(repo_root: Path, ctx: ContextBundle, max_files: int = 5) -> dict[str, list[str]]:
+    """Extract compact AST class-field and function signatures so LLMs never hallucinate attributes."""
+    cards: dict[str, list[str]] = {}
+    for fdiff in ctx.diff.files:
+        if fdiff.status == "deleted" or not fdiff.path.endswith(".py"):
+            continue
+        if Path(fdiff.path).name.startswith("test_"):
+            continue
+        target = repo_root / fdiff.path
+        if not target.is_file():
+            continue
+        try:
+            tree = ast.parse(target.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+        entries: list[str] = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                fields = [
+                    stmt.target.id
+                    for stmt in node.body
+                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+                ]
+                methods = [
+                    m.name
+                    for m in node.body
+                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and not m.name.startswith("__")
+                ]
+                entries.append(f"class {node.name}(fields={fields[:12]}, methods={methods[:8]})")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                args = [a.arg for a in node.args.args]
+                entries.append(f"def {node.name}({', '.join(args[:8])})")
+        if entries:
+            cards[fdiff.path] = entries[:15]
+        if len(cards) >= max_files:
+            break
+    return cards
+
+
 def _collect_file_excerpts(repo_root: Path, ctx: ContextBundle, max_files: int = 4) -> dict[str, str]:
     excerpts: dict[str, str] = {}
     code_exts = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".rs")
@@ -408,6 +447,7 @@ def _build_synth_payload_dict(
         "pr_intent": ctx.pr_intent,
         "import_root_hint": import_hint,
         "changed_files": [f.path for f in ctx.diff.files],
+        "ast_signature_cards": _extract_ast_signature_cards(repo_root, ctx),
         "changed_file_excerpts": _collect_file_excerpts(repo_root, ctx),
         "impacted_files": ctx.call_graph.impacted_files,
         "downstream_callers": ctx.call_graph.downstream_callers,
@@ -477,6 +517,18 @@ def _materialize_generated_artifacts(
     return artifacts
 
 
+def _has_modified_tests(ctx: ContextBundle) -> bool:
+    for f in ctx.diff.files:
+        name = Path(f.path).name.lower()
+        if (
+            "/tests/" in f"/{f.path}"
+            or name.startswith("test_")
+            or name.endswith(("_test.py", ".test.ts", ".test.js", ".test.mjs", "_test.go"))
+        ):
+            return True
+    return False
+
+
 def plan_and_synthesize_tests(
     repo_root: Path,
     ctx: ContextBundle,
@@ -488,6 +540,8 @@ def plan_and_synthesize_tests(
 ) -> TestSynthesisOutcome:
     """Plan tests, synthesize new tests/benchmarks, and propose/verify edits to existing tests."""
     if not cfg.synthesize_tests or not ctx.diff.files:
+        return TestSynthesisOutcome()
+    if cfg.skip_synth_if_tested and _has_modified_tests(ctx):
         return TestSynthesisOutcome()
 
     persistence = choose_persistence(ctx, cfg)
@@ -528,9 +582,19 @@ def repair_synthesized_tests(
     failed_suite: SuiteRunResult,
     llm: LLMProvider,
 ) -> bool:
-    """Attempt a 1-shot repair when synthesized tests fail due to import/setup errors."""
+    """Attempt a 1-shot repair when synthesized tests fail due to import, discovery, or polyglot syntax errors."""
     error_text = f"{failed_suite.stderr}\n{failed_suite.stdout}"
-    setup_errors = ("ImportError", "ModuleNotFoundError", "NameError", "SyntaxError", "NO TESTS RAN", "AttributeError")
+    setup_errors = (
+        "ImportError",
+        "ModuleNotFoundError",
+        "NameError",
+        "SyntaxError",
+        "NO TESTS RAN",
+        "AttributeError",
+        "TypeError",
+        "ReferenceError",
+        "cannot find",
+    )
     if not any(err in error_text for err in setup_errors):
         return False
 
@@ -538,6 +602,7 @@ def repair_synthesized_tests(
     for art in artifacts:
         if art.kind not in {"unit_test", "integration_test"}:
             continue
+        is_py = art.path.endswith(".py")
         payload = {
             "path": art.path,
             "current_content": art.content,
@@ -550,9 +615,12 @@ def repair_synthesized_tests(
         candidate = str(raw.get("content", "")).strip()
         if not candidate:
             continue
-        try:
-            ast.parse(candidate)
-        except SyntaxError:
+        if is_py:
+            try:
+                ast.parse(candidate)
+            except SyntaxError:
+                continue
+        elif candidate.count("{") != candidate.count("}") or candidate.count("(") != candidate.count(")"):
             continue
 
         dest = repo_root / art.path

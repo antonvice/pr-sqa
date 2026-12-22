@@ -142,6 +142,37 @@ class MockLLMProvider:
         }
 
 
+class StaticFallbackLLMProvider:
+    """Deterministic offline fallback when a local or cloud LLM endpoint is unreachable."""
+
+    def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
+        try:
+            payload = json.loads(user_prompt)
+        except json.JSONDecodeError:
+            payload = {}
+
+        if "reply_to_lead" in system_prompt:
+            return {"answer": "LLM offline; deterministic context only.", "referenced_files": []}
+        if "synthesize_tests" in system_prompt:
+            return {"tests": [], "benchmarks": [], "suggested_tests": [], "test_edits": []}
+        intent = payload.get("pr_intent_hint", "mixed")
+        impacted = payload.get("call_graph_impact", {}).get("impacted_files", [])
+        return {
+            "pr_intent": intent,
+            "call_graph_impact_summary": f"Checked {len(impacted)} impacted file(s) deterministically (LLM unreachable).",
+            "rubric_scores": {
+                "correctness": "pass",
+                "call_graph_safety": "pass",
+                "security": "pass",
+                "test_adequacy": "pass",
+                "conciseness": "pass",
+            },
+            "valid": True,
+            "summary": "AI review skipped (LLM endpoint unreachable); deterministic static, call-graph, and verification checks completed.",
+            "findings": [],
+        }
+
+
 class _BaseHTTPJsonProvider:
     """Shared HTTP POST + retry plumbing for JSON LLM endpoints."""
 
@@ -190,10 +221,16 @@ class _BaseHTTPJsonProvider:
 
 
 class OpenAICompatLLMProvider(_BaseHTTPJsonProvider):
-    """Zero-dependency OpenAI-compatible HTTP client (Ollama /v1, llama.cpp, LM Studio, vLLM, OpenAI)."""
+    """Zero-dependency OpenAI-compatible HTTP client (OpenAI, TogetherAI, Ollama, llama.cpp, LM Studio, vLLM)."""
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
+        prov = self.cfg.provider.lower()
         base = self.cfg.base_url.rstrip("/")
+        if base == "http://localhost:11434/v1":
+            if prov == "openai":
+                base = "https://api.openai.com/v1"
+            elif prov in {"together", "togetherai"}:
+                base = "https://api.together.xyz/v1"
         url = f"{base}/chat/completions"
         payload: dict = {
             "model": self.cfg.model,
@@ -205,7 +242,7 @@ class OpenAICompatLLMProvider(_BaseHTTPJsonProvider):
         }
         if self.cfg.max_tokens > 0:
             payload["max_tokens"] = self.cfg.max_tokens
-        if self.cfg.provider.lower() in {"openai", "openai_compat", "ollama", "lmstudio"}:
+        if prov in {"openai", "openai_compat", "together", "togetherai", "ollama", "lmstudio"}:
             payload["response_format"] = {"type": "json_object"}
 
         headers = {"Content-Type": "application/json"}
@@ -230,7 +267,7 @@ class OpenAICompatLLMProvider(_BaseHTTPJsonProvider):
 
 
 class AnthropicLLMProvider(_BaseHTTPJsonProvider):
-    """Zero-dependency Anthropic Messages API client."""
+    """Zero-dependency Anthropic Messages API client (Claude)."""
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
         base = self.cfg.base_url.rstrip("/")
@@ -239,7 +276,7 @@ class AnthropicLLMProvider(_BaseHTTPJsonProvider):
         url = f"{base}/messages"
         payload = {
             "model": self.cfg.model,
-            "max_tokens": 4096,
+            "max_tokens": self.cfg.max_tokens if self.cfg.max_tokens > 0 else 4096,
             "temperature": self.cfg.temperature,
             "system": system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
@@ -259,6 +296,41 @@ class AnthropicLLMProvider(_BaseHTTPJsonProvider):
         return extract_json_object("\n".join(text_blocks))
 
 
+class GeminiLLMProvider(_BaseHTTPJsonProvider):
+    """Zero-dependency Google Gemini API (`generateContent`) client."""
+
+    def complete_json(self, system_prompt: str, user_prompt: str) -> dict:
+        base = self.cfg.base_url.rstrip("/")
+        if base == "http://localhost:11434/v1":
+            base = "https://generativelanguage.googleapis.com/v1beta"
+        model = self.cfg.model.removeprefix("models/")
+        url = f"{base}/models/{model}:generateContent"
+        gen_cfg: dict = {
+            "temperature": self.cfg.temperature,
+            "responseMimeType": "application/json",
+        }
+        if self.cfg.max_tokens > 0:
+            gen_cfg["maxOutputTokens"] = self.cfg.max_tokens
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.api_key:
+            headers["x-goog-api-key"] = self.cfg.api_key
+        body = self._post_json(url, payload, headers)
+        usage = body.get("usageMetadata", {}) if isinstance(body, dict) else {}
+        self.last_usage = (
+            int(usage.get("promptTokenCount", 0) or 0),
+            int(usage.get("candidatesTokenCount", 0) or 0),
+        )
+        candidates = body.get("candidates", []) if isinstance(body, dict) else []
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        text = "\n".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+        return extract_json_object(text)
+
+
 class TrackedFallbackLLMProvider:
     """Wraps primary + optional fallback provider with disk caching, token, and latency tracking."""
 
@@ -269,12 +341,14 @@ class TrackedFallbackLLMProvider:
         fallback: LLMProvider | None = None,
         fallback_label: str = "",
         cache_file: Path | None = None,
+        fallback_on_connection_error: bool = False,
     ) -> None:
         self.primary = primary
         self.primary_label = primary_label
         self.fallback = fallback
         self.fallback_label = fallback_label
         self.cache_file = cache_file
+        self.fallback_on_connection_error = fallback_on_connection_error
         self._lock = threading.Lock()
         self.stats = LLMUsageSnapshot(model_used=primary_label)
         self._cache = self._load_cache()
@@ -324,8 +398,10 @@ class TrackedFallbackLLMProvider:
 
         try:
             result = active_provider.complete_json(system_prompt, user_prompt)
-        except Exception:
+        except Exception as exc:
             if self.fallback is None:
+                raise
+            if self.fallback_on_connection_error and "Cannot reach" not in str(exc) and "failed:" not in str(exc):
                 raise
             active_provider = self.fallback
             active_label = self.fallback_label
@@ -359,20 +435,27 @@ def _build_single_provider(cfg: LLMConfig) -> LLMProvider:
     provider = cfg.provider.lower()
     if provider == "mock":
         return MockLLMProvider()
-    if provider in {"openai_compat", "openai", "ollama", "vllm", "lmstudio"}:
+    if provider in {"openai_compat", "openai", "together", "togetherai", "ollama", "vllm", "lmstudio"}:
         return OpenAICompatLLMProvider(cfg)
-    if provider == "anthropic":
+    if provider in {"anthropic", "claude"}:
         return AnthropicLLMProvider(cfg)
+    if provider == "gemini":
+        return GeminiLLMProvider(cfg)
     raise ValueError(f"Unsupported LLM provider: {cfg.provider}")
 
 
-def build_llm_provider(cfg: LLMConfig, repo_root: Path | None = None) -> TrackedFallbackLLMProvider:
+def build_llm_provider(
+    cfg: LLMConfig,
+    repo_root: Path | None = None,
+    allow_offline_fallback: bool = False,
+) -> TrackedFallbackLLMProvider:
     """Build a telemetry-tracked, disk-cached provider with optional fallback failover."""
     primary = _build_single_provider(cfg)
     primary_label = f"{cfg.provider}:{cfg.model}"
 
     fallback: LLMProvider | None = None
     fallback_label = ""
+    fallback_conn_only = False
     if cfg.fallback_provider:
         fb_cfg = LLMConfig(
             provider=cfg.fallback_provider,
@@ -380,11 +463,16 @@ def build_llm_provider(cfg: LLMConfig, repo_root: Path | None = None) -> Tracked
             base_url=cfg.fallback_base_url or cfg.base_url,
             api_key=cfg.fallback_api_key or cfg.api_key,
             temperature=cfg.temperature,
+            max_tokens=cfg.max_tokens,
             timeout_seconds=cfg.timeout_seconds,
             max_retries=cfg.max_retries,
         )
         fallback = _build_single_provider(fb_cfg)
         fallback_label = f"{fb_cfg.provider}:{fb_cfg.model}"
+    elif allow_offline_fallback and cfg.fallback_on_unreachable and cfg.provider.lower() != "mock":
+        fallback = StaticFallbackLLMProvider()
+        fallback_label = "deterministic:offline-static"
+        fallback_conn_only = True
 
     cache_file = (repo_root / cfg.cache_path) if (repo_root is not None and cfg.enable_cache) else None
     return TrackedFallbackLLMProvider(
@@ -393,4 +481,5 @@ def build_llm_provider(cfg: LLMConfig, repo_root: Path | None = None) -> Tracked
         fallback=fallback,
         fallback_label=fallback_label,
         cache_file=cache_file,
+        fallback_on_connection_error=fallback_conn_only,
     )

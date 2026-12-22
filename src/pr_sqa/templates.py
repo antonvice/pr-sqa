@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DEFAULT_CONFIG_TOML = """[llm]
-# Model-agnostic adapter: "mock", "openai_compat", "ollama", "lmstudio", or "anthropic"
+# Model-agnostic adapter: "mock", "openai", "gemini", "togetherai", "claude", "anthropic", "openai_compat", "ollama", or "lmstudio"
 # Swap models or self-hosted endpoints with `pr-sqa use <preset>` without touching pipeline code.
 provider = "mock"
 model = "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
@@ -14,6 +14,7 @@ max_retries = 1
 max_tool_steps = 3
 enable_cache = true
 compact_prompts = false
+fallback_on_unreachable = true
 # fallback_provider = "ollama"
 # fallback_model = "llama3.1:8b"
 # fallback_base_url = "http://localhost:11434/v1"
@@ -38,6 +39,7 @@ synthesize_benchmarks = true
 repair_broken_synthesized = true
 apply_test_edits = false
 verify_proposed_edits = true
+skip_synth_if_tested = false
 # "auto" decides ephemeral vs permanent based on PR complexity threshold
 persistence_mode = "auto"
 complexity_threshold_lines = 80

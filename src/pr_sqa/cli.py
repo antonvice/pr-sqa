@@ -40,6 +40,12 @@ LLM_PRESETS: dict[str, tuple[str, str, str, str]] = {
         "http://localhost:11434/v1",
         "Run: ollama run hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M",
     ),
+    "unsloth-llama": (
+        "openai_compat",
+        "Qwen3.5-4B",
+        "http://localhost:18080/v1",
+        "Serve your downloaded Unsloth GGUF via ~/.unsloth/llama.cpp/build/bin/llama-server --port 18080",
+    ),
     "lmstudio-qwen": (
         "lmstudio",
         "unsloth/qwen2.5-coder-7b-instruct",
@@ -50,13 +56,37 @@ LLM_PRESETS: dict[str, tuple[str, str, str, str]] = {
         "openai_compat",
         "gpt-4o-mini",
         "https://api.openai.com/v1",
-        "Set: export PR_SQA_LLM_API_KEY=sk-... (or pass --api-key during `pr-sqa setup`)",
+        "Set: export PR_SQA_LLM_API_KEY=sk-... (or OPENAI_API_KEY, or pass --api-key during `pr-sqa setup`)",
+    ),
+    "gemini": (
+        "gemini",
+        "gemini-2.5-flash",
+        "https://generativelanguage.googleapis.com/v1beta",
+        "Set: export PR_SQA_LLM_API_KEY=... (or GEMINI_API_KEY / GOOGLE_API_KEY)",
+    ),
+    "together": (
+        "togetherai",
+        "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "https://api.together.xyz/v1",
+        "Set: export PR_SQA_LLM_API_KEY=... (or TOGETHER_API_KEY)",
+    ),
+    "togetherai": (
+        "togetherai",
+        "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "https://api.together.xyz/v1",
+        "Set: export PR_SQA_LLM_API_KEY=... (or TOGETHER_API_KEY)",
+    ),
+    "claude": (
+        "claude",
+        "claude-sonnet-4-20250514",
+        "https://api.anthropic.com/v1",
+        "Set: export PR_SQA_LLM_API_KEY=sk-ant-... (or ANTHROPIC_API_KEY)",
     ),
     "anthropic": (
         "anthropic",
         "claude-sonnet-4-20250514",
         "https://api.anthropic.com/v1",
-        "Set: export PR_SQA_LLM_API_KEY=sk-ant-... (or pass --api-key during `pr-sqa setup`)",
+        "Set: export PR_SQA_LLM_API_KEY=sk-ant-... (or ANTHROPIC_API_KEY)",
     ),
     "mock": (
         "mock",
@@ -77,6 +107,9 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fail-fast", action="store_true", help="Abort remaining suites on first failure.")
     p.add_argument("--parallel-suites", action="store_true", help="Run test suites concurrently.")
     p.add_argument("--apply-test-edits", action="store_true", help="Apply validated AI test updates directly.")
+    p.add_argument("--fast", action="store_true", help="Skip temporary test synthesis if tests already changed & skip tool steps.")
+    p.add_argument("--ticket", default=None, help="Linked issue/ticket acceptance criteria for PR scope checks.")
+    p.add_argument("--ticket-file", default=None, help="Path to file with linked issue/ticket acceptance criteria.")
     p.add_argument("--format", choices=["markdown", "json", "sarif"], default="markdown", help="Output format.")
     p.add_argument("--output", default=None, help="Optional file path to write report.")
 
@@ -121,6 +154,7 @@ def _add_subparsers(parser: argparse.ArgumentParser) -> None:
     hook_p.add_argument("remote_url", nargs="?", default="")
     hook_p.add_argument("--repo", default=".", help="Path to git repository root.")
     hook_p.add_argument("--mock", action="store_true", help="Force mock provider.")
+    hook_p.add_argument("--interactive", action="store_true", help="Prompt interactively to apply verified test patches.")
 
     use_p = sub.add_parser("use", help="Switch LLM preset in pr-sqa.toml.")
     use_p.add_argument("preset", choices=sorted(LLM_PRESETS.keys()), help="LLM preset name.")
@@ -194,7 +228,12 @@ def main(argv: list[str] | None = None) -> int:
         return rc
     if args.command == "hook-run":
         stdin_text = "" if sys.stdin.isatty() else sys.stdin.read()
-        return run_pre_push_hook(Path(args.repo).resolve(), stdin_text, force_mock=args.mock)
+        return run_pre_push_hook(
+            Path(args.repo).resolve(),
+            stdin_text,
+            force_mock=args.mock,
+            interactive=args.interactive,
+        )
     if args.command == "doctor":
         return _cmd_doctor(Path(args.repo).resolve(), check_llm=args.check_llm)
     if args.command == "clean":
@@ -222,8 +261,8 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     print("  2. Inspect created tests & comments anytime: `./pr-sqa view --tests --edits` (or `pr-sqa view`).")
     if args.ci != "none":
         print("  3. Post-push on GitHub PR: `.github/workflows/pr-sqa.yml` runs on PR open/update & posts PR comments.")
-        if args.preset in {"openai", "anthropic"}:
-            print("     Remember to add `PR_SQA_LLM_API_KEY` in GitHub Repo -> Settings -> Secrets -> Actions.")
+        if args.preset in {"openai", "gemini", "together", "togetherai", "claude", "anthropic"}:
+            print("     Remember to add `PR_SQA_LLM_API_KEY` (or provider key secret) in GitHub Repo -> Settings -> Secrets.")
     return 0
 
 
@@ -357,6 +396,15 @@ def _cmd_run(args: argparse.Namespace, is_check: bool = False) -> int:
         cfg.runner.parallel_suites = True
     if args.apply_test_edits:
         cfg.tests.apply_test_edits = True
+    if getattr(args, "fast", False):
+        cfg.tests.skip_synth_if_tested = True
+        cfg.llm.max_tool_steps = 0
+    if getattr(args, "ticket", None):
+        cfg.context.ticket_text = str(args.ticket)
+    elif getattr(args, "ticket_file", None):
+        tp = Path(args.ticket_file)
+        if tp.is_file():
+            cfg.context.ticket_text = tp.read_text(encoding="utf-8", errors="ignore")
 
     if is_check and (args.base is None or args.head is None):
         auto_base, auto_head = _auto_detect_refs(repo_root)
@@ -490,6 +538,23 @@ def _cmd_init(repo_root: Path, force: bool, ci_provider: str, with_hook: bool) -
     return 0
 
 
+def _detect_local_unsloth() -> tuple[str | None, list[str]]:
+    home = Path.home()
+    llama_bin = home / ".unsloth" / "llama.cpp" / "build" / "bin" / "llama-server"
+    hub_dir = home / ".cache" / "huggingface" / "hub"
+    models: list[str] = []
+    if hub_dir.is_dir():
+        try:
+            models = sorted(
+                p.name.removeprefix("models--").replace("--", "/")
+                for p in hub_dir.iterdir()
+                if p.is_dir() and p.name.startswith("models--unsloth--") and "GGUF" in p.name.upper()
+            )
+        except OSError:
+            models = []
+    return (str(llama_bin) if llama_bin.is_file() else None), models
+
+
 def _cmd_doctor(repo_root: Path, check_llm: bool = False) -> int:
     cfg = load_config(repo_root)
     docker_bin = shutil.which("docker")
@@ -506,10 +571,14 @@ def _cmd_doctor(repo_root: Path, check_llm: bool = False) -> int:
         "config_file": (repo_root / "pr-sqa.toml").exists(),
         "pre_push_hook": (repo_root / ".git" / "hooks" / "pre-push").exists(),
         "github_token": bool(os.getenv("GITHUB_TOKEN")),
+        "llm_api_key": bool(cfg.llm.api_key),
     }
     for name, ok in checks.items():
         status = "OK" if ok else "MISSING"
         print(f"[{status}] {name}")
+    llama_server_path, unsloth_models = _detect_local_unsloth()
+    if llama_server_path or unsloth_models:
+        print(f"[INFO] unsloth_local: server={'yes' if llama_server_path else 'no'} models={unsloth_models[:5]}")
     print(f"Configured LLM provider: {cfg.llm.provider} ({cfg.llm.model} @ {cfg.llm.base_url})")
     print(f"Configured runner mode: {cfg.runner.mode} (network={cfg.runner.docker_network})")
 

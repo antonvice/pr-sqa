@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from pr_sqa.config import load_config
@@ -48,7 +49,28 @@ def resolve_pre_push_range(repo_root: Path, stdin_lines: list[str]) -> tuple[str
     return None
 
 
-def run_pre_push_hook(repo_root: Path, stdin_text: str, force_mock: bool = False) -> int:
+def maybe_prompt_apply_edits(repo_root: Path, report, interactive: bool = False) -> None:
+    if not interactive or not sys.stdin.isatty():
+        return
+    verified_edits = [e for e in getattr(report, "proposed_test_edits", []) if e.verified is not False]
+    if not verified_edits:
+        return
+    try:
+        answer = input(f"[pr-sqa] Apply {len(verified_edits)} verified test patch(es) now? [y/N]: ").strip().lower()
+    except EOFError:
+        return
+    if answer in {"y", "yes"}:
+        _rc, applied = apply_proposed_edits(repo_root, include_unverified=False)
+        for path in applied:
+            print(f"[pr-sqa] Applied patch: {path}")
+
+
+def run_pre_push_hook(
+    repo_root: Path,
+    stdin_text: str,
+    force_mock: bool = False,
+    interactive: bool = False,
+) -> int:
     """Execute PR SQA on commits being pushed and print summary + artifact locations."""
     diff_range = resolve_pre_push_range(repo_root, stdin_text.splitlines())
     if diff_range is None:
@@ -77,6 +99,7 @@ def run_pre_push_hook(repo_root: Path, stdin_text: str, force_mock: bool = False
 
     print(report.markdown)
     _print_created_summary(repo_root)
+    maybe_prompt_apply_edits(repo_root, report, interactive=interactive)
     if report.verdict == "PASS":
         return 0
     print("[pr-sqa] Push blocked due to CHANGES_REQUESTED (use `git push --no-verify` to bypass).")

@@ -100,14 +100,15 @@ Edit `pr-sqa.toml` in your repository root to match your stack and policy:
 
 ```toml
 [llm]
-# Supported providers: "ollama", "lmstudio", "openai_compat", "anthropic", "mock"
-# Switch presets cleanly with: pr-sqa use unsloth-qwen | openai | anthropic | mock
+# Switch presets cleanly with: pr-sqa use gemini | openai | togetherai | claude | unsloth-qwen | unsloth-llama | mock
+# Canonical provider env keys (GEMINI_API_KEY, OPENAI_API_KEY, TOGETHER_API_KEY, ANTHROPIC_API_KEY) work automatically.
 provider = "ollama"
 model = "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
 base_url = "http://localhost:11434/v1"
 temperature = 0.1
 timeout_seconds = 180
 max_retries = 1
+fallback_on_unreachable = true
 
 [context]
 include_call_graph = true

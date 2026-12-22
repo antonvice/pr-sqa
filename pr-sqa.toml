@@ -1,6 +1,6 @@
 [llm]
-# Model-agnostic adapter: "mock", "openai_compat", "ollama", "lmstudio", or "anthropic"
-# Swap models cleanly with `./pr-sqa use <preset>` (unsloth-qwen, openai, anthropic, mock).
+# Model-agnostic adapter: "mock", "openai", "gemini", "togetherai", "claude", "anthropic", "openai_compat", "ollama", or "lmstudio"
+# Swap models cleanly with `./pr-sqa use <preset>` (gemini, openai, togetherai, claude, unsloth-qwen, unsloth-llama, mock).
 provider = "ollama"
 model = "hf.co/unsloth/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
 base_url = "http://localhost:11434/v1"
@@ -10,6 +10,7 @@ max_retries = 1
 max_tool_steps = 3
 enable_cache = true
 compact_prompts = true
+fallback_on_unreachable = true
 # Optional automatic failover if primary model is deprecated or unreachable:
 # fallback_provider = "ollama"
 # fallback_model = "llama3.1:8b"
@@ -46,6 +47,7 @@ synthesize_benchmarks = true
 repair_broken_synthesized = true
 apply_test_edits = false
 verify_proposed_edits = true
+skip_synth_if_tested = false
 # "auto" decides ephemeral vs permanent based on PR complexity threshold
 persistence_mode = "auto"
 complexity_threshold_lines = 80
