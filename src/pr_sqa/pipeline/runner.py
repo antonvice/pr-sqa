@@ -269,25 +269,41 @@ def _compare_and_update_baselines(
 
 
 def _local_env(repo_root: Path) -> dict[str, str]:
-    """Preserve active Python toolchain and isolate PR SQA's own LLM overrides/keys from user test suites."""
+    """Preserve repo toolchains (.venv, node_modules/.bin) and isolate PR SQA's LLM overrides."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("PR_SQA_LLM_")}
-    py_bin_dir = str(Path(sys.executable).parent)
-    existing_path = env.get("PATH", "")
-    if py_bin_dir not in existing_path.split(os.pathsep):
-        env["PATH"] = f"{py_bin_dir}{os.pathsep}{existing_path}" if existing_path else py_bin_dir
+    bin_candidates = [
+        repo_root / ".venv" / "bin",
+        repo_root / "venv" / "bin",
+        repo_root / "node_modules" / ".bin",
+        Path(sys.executable).parent,
+    ]
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    prepend_bins = [str(d) for d in bin_candidates if d.is_dir() and str(d) not in path_parts]
+    if prepend_bins:
+        env["PATH"] = os.pathsep.join([*prepend_bins, *path_parts])
 
-    src_dir = repo_root / "src"
-    if src_dir.is_dir():
-        existing_pp = env.get("PYTHONPATH", "")
-        src_str = str(src_dir)
-        if src_str not in existing_pp.split(os.pathsep):
-            env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing_pp}" if existing_pp else src_str
+    pp_parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    for candidate in (repo_root / "src", repo_root):
+        cand_str = str(candidate)
+        if candidate.is_dir() and cand_str not in pp_parts:
+            pp_parts.insert(0, cand_str)
+    if pp_parts:
+        env["PYTHONPATH"] = os.pathsep.join(pp_parts)
 
     return env
 
 
 def _exec_compose_suite(repo_root: Path, cfg: RunnerConfig, name: str, inner_cmd: str) -> SuiteRunResult:
     """Run integration suite inside a Docker Compose sidecar environment and tear down cleanly."""
+    if not inner_cmd.strip():
+        return SuiteRunResult(
+            name=name,
+            command="(none detected)",
+            passed=True,
+            exit_code=0,
+            duration_seconds=0.0,
+            stdout="Skipped: no existing test suite detected in repository.",
+        )
     if shutil.which("docker") is None:
         return SuiteRunResult(
             name=name,
@@ -341,6 +357,15 @@ def _exec_compose_suite(repo_root: Path, cfg: RunnerConfig, name: str, inner_cmd
 
 
 def _exec_suite(repo_root: Path, cfg: RunnerConfig, name: str, inner_cmd: str) -> SuiteRunResult:
+    if not inner_cmd.strip():
+        return SuiteRunResult(
+            name=name,
+            command="(none detected)",
+            passed=True,
+            exit_code=0,
+            duration_seconds=0.0,
+            stdout="Skipped: no existing test suite detected in repository.",
+        )
     start = time.monotonic()
     env: dict[str, str] | None = None
 

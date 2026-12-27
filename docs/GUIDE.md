@@ -35,9 +35,26 @@ Verify installation:
 pr-sqa --version
 ```
 
-### Step 2: One-Command Setup (Pre-Push Hook + Post-Push PR CI + LLM Key)
+### Step 2: Point Once Globally & Run Anywhere (OR Per-Repo Setup)
 
-Run `pr-sqa setup` inside the repository you want to protect:
+Want `pr-sqa` to work immediately inside **any** git folder with zero per-repo configuration? Run `pr-sqa point` once:
+
+```bash
+# Point at a local Unsloth / llama.cpp / vLLM / LM Studio / Ollama server (auto-queries /v1/models):
+pr-sqa point http://localhost:18080/v1
+
+# Or point globally at a cloud preset + key (saved in ~/.config/pr-sqa/ with 0600 env permissions):
+pr-sqa point gemini --api-key "AIza..."
+pr-sqa use claude --global
+
+# Now cd into ANY git folder (Python, JS/TS, Go, Rust, Java, .NET, monorepo, even 1-commit or 0-test repos):
+cd ~/projects/anything
+pr-sqa
+```
+
+Config layers cleanly as: **auto-detected repo stack -> `~/.config/pr-sqa/config.toml` -> repo `pr-sqa.toml` -> env vars** (`$PR_SQA_HOME` overrides `~/.config/pr-sqa`).
+
+Or, to add repo-level pre-push hooks and CI workflows, run `pr-sqa setup` inside a repository:
 
 ```bash
 cd /path/to/your-project

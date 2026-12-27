@@ -183,7 +183,53 @@ def _load_llm_config(llm_raw: dict) -> LLMConfig:
     )
 
 
-def _load_runner_config(runner_raw: dict) -> RunnerConfig:
+from pr_sqa.context.detector import DEFAULT_VENDOR_IGNORES, RepoProfile, detect_repo_profile
+
+
+def get_global_config_dir() -> Path:
+    """Return user-wide config dir (~/.config/pr-sqa, honoring PR_SQA_HOME / XDG_CONFIG_HOME)."""
+    pr_sqa_home = os.getenv("PR_SQA_HOME")
+    if pr_sqa_home:
+        return Path(pr_sqa_home).expanduser()
+    xdg = os.getenv("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "pr-sqa"
+    return Path.home() / ".config" / "pr-sqa"
+
+
+def _merge_dicts(base: dict, override: dict) -> dict:
+    """Recursively merge TOML section dicts so repo config overrides global config cleanly."""
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _merge_dicts(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _infer_llm_from_env(raw: dict) -> dict:
+    """Auto-select a configured cloud or URL provider from env if neither TOML nor PR_SQA_LLM_PROVIDER set one."""
+    llm_raw = dict(raw.get("llm", {}))
+    if os.getenv("PR_SQA_LLM_PROVIDER") or llm_raw.get("provider"):
+        return llm_raw
+    if os.getenv("PR_SQA_LLM_BASE_URL"):
+        llm_raw["provider"] = "openai_compat"
+        return llm_raw
+    for provider, default_model, env_names in (
+        ("gemini", "gemini-2.5-flash", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+        ("openai_compat", "gpt-4.1-mini", ("OPENAI_API_KEY",)),
+        ("togetherai", "Qwen/Qwen3-235B-A22B-Instruct-2507-tput", ("TOGETHER_API_KEY",)),
+        ("anthropic", "claude-sonnet-4-20250514", ("ANTHROPIC_API_KEY",)),
+    ):
+        if any(os.getenv(name) for name in env_names):
+            llm_raw["provider"] = provider
+            llm_raw.setdefault("model", default_model)
+            return llm_raw
+    return llm_raw
+
+
+def _load_runner_config(runner_raw: dict, profile: RepoProfile | None = None) -> RunnerConfig:
     raw_suites = runner_raw.get("path_suites", [])
     path_suites = [
         PathSuiteRule(
@@ -194,17 +240,22 @@ def _load_runner_config(runner_raw: dict) -> RunnerConfig:
         for s in raw_suites
         if isinstance(s, dict) and s.get("pattern") and s.get("command")
     ]
+    if not path_suites and profile is not None:
+        path_suites = list(profile.path_suites)
+    default_unit = profile.unit_test_cmd if profile is not None else "python3 -m unittest discover -s tests"
+    default_integ = profile.integration_test_cmd if profile is not None else "python3 -m unittest discover -s tests"
+    default_image = profile.docker_image if profile is not None else "pr-sqa-runner:latest"
     return RunnerConfig(
         mode=os.getenv("PR_SQA_RUNNER_MODE") or str(runner_raw.get("mode", "local")),
-        docker_image=str(runner_raw.get("docker_image", "pr-sqa-runner:latest")),
+        docker_image=str(runner_raw.get("docker_image") or default_image),
         dockerfile=str(runner_raw.get("dockerfile", "docker/Dockerfile.runner")),
         docker_network=os.getenv("PR_SQA_RUNNER_NETWORK") or str(runner_raw.get("docker_network", "none")),
         auto_build_docker=bool(runner_raw.get("auto_build_docker", True)),
         docker_compose_file=str(runner_raw.get("docker_compose_file", "")),
         docker_compose_service=str(runner_raw.get("docker_compose_service", "")),
-        unit_test_cmd=str(runner_raw.get("unit_test_cmd", "python3 -m unittest discover -s tests")),
-        integration_test_cmd=str(
-            runner_raw.get("integration_test_cmd", "python3 -m unittest discover -s tests")
+        unit_test_cmd=str(runner_raw["unit_test_cmd"]) if "unit_test_cmd" in runner_raw else default_unit,
+        integration_test_cmd=(
+            str(runner_raw["integration_test_cmd"]) if "integration_test_cmd" in runner_raw else default_integ
         ),
         cpu_limit=str(runner_raw.get("cpu_limit", "2.0")),
         memory_limit=str(runner_raw.get("memory_limit", "2g")),
@@ -260,12 +311,72 @@ def save_env_key(repo_root: Path, key: str, value: str, filename: str = ".pr-sqa
     return target
 
 
+def save_global_env_key(key: str, value: str) -> Path:
+    """Persist an API key in user-wide config dir (~/.config/pr-sqa/env) with 0600 permissions."""
+    return save_env_key(get_global_config_dir(), key, value, filename="env")
+
+
+def save_global_llm_config(provider: str, model: str, base_url: str) -> Path:
+    """Create or update [llm] section inside ~/.config/pr-sqa/config.toml."""
+    global_dir = get_global_config_dir()
+    global_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = global_dir / "config.toml"
+    existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+    new_block = (
+        "[llm]\n"
+        f'provider = "{provider}"\n'
+        f'model = "{model}"\n'
+        f'base_url = "{base_url}"\n'
+    )
+    if "[llm]" in existing:
+        lines = existing.splitlines(keepends=True)
+        out: list[str] = []
+        in_llm = False
+        replaced = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("["):
+                in_llm = stripped == "[llm]"
+                if in_llm:
+                    replaced = True
+                    out.append(new_block)
+                    continue
+            if not in_llm:
+                out.append(line)
+        cfg_path.write_text("".join(out) if replaced else new_block + "\n" + existing, encoding="utf-8")
+    else:
+        sep = "\n" if existing and not existing.endswith("\n") else ""
+        cfg_path.write_text(new_block + (sep + existing if existing else ""), encoding="utf-8")
+    return cfg_path
+
+
+def _load_env_file(env_file: Path) -> None:
+    if not env_file.is_file():
+        return
+    for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
 def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig:
-    """Load .env/.pr-sqa/env, then TOML config, then apply env overrides."""
+    """Load repo/global env files, merge global + repo TOML, and auto-detect repo stack defaults."""
     load_dotenv(repo_root)
+    _load_env_file(get_global_config_dir() / "env")
+
+    global_cfg = get_global_config_dir() / "config.toml"
+    global_raw: dict = tomllib.loads(global_cfg.read_text(encoding="utf-8")) if global_cfg.exists() else {}
     target = config_path or (repo_root / "pr-sqa.toml")
-    raw: dict = tomllib.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
-    ctx_raw = raw.get("context", {})
+    repo_raw: dict = tomllib.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+    raw: dict = _merge_dicts(global_raw, repo_raw)
+    raw["llm"] = _infer_llm_from_env(raw)
+
+    profile = detect_repo_profile(repo_root)
+    ctx_raw = dict(raw.get("context", {}))
+    if "ignore_paths" not in ctx_raw:
+        ctx_raw["ignore_paths"] = list(dict.fromkeys([*DEFAULT_IGNORE_PATHS, *DEFAULT_VENDOR_IGNORES]))
     tests_raw = raw.get("tests", {})
     review_raw = raw.get("review", {})
 
@@ -325,6 +436,6 @@ def load_config(repo_root: Path, config_path: Path | None = None) -> PRSqaConfig
         llm=_load_llm_config(raw.get("llm", {})),
         context=context,
         tests=tests,
-        runner=_load_runner_config(raw.get("runner", {})),
+        runner=_load_runner_config(raw.get("runner", {}), profile=profile),
         review=review,
     )

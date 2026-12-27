@@ -11,10 +11,21 @@ import shutil
 import stat
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from pr_sqa import __version__
-from pr_sqa.config import load_config, save_env_key
+from pr_sqa.config import (
+    _PROVIDER_KEY_ENV_MAP,
+    get_global_config_dir,
+    load_config,
+    save_env_key,
+    save_global_env_key,
+    save_global_llm_config,
+)
+from pr_sqa.context.detector import detect_repo_profile
+from pr_sqa.context.diff_parser import EMPTY_TREE_SHA, resolve_git_root
 from pr_sqa.hooks import apply_proposed_edits, render_last_view, run_pre_push_hook
 from pr_sqa.llm.provider import build_llm_provider
 from pr_sqa.pipeline.evals import format_eval_markdown, run_eval_suite
@@ -114,9 +125,7 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--output", default=None, help="Optional file path to write report.")
 
 
-def _add_subparsers(parser: argparse.ArgumentParser) -> None:
-    sub = parser.add_subparsers(dest="command")
-
+def _add_setup_parsers(sub: argparse._SubParsersAction) -> None:
     setup_p = sub.add_parser("setup", help="One-command setup: config, LLM preset/key, pre-push hook, and PR CI.")
     setup_p.add_argument("--repo", default=".", help="Target repository root.")
     setup_p.add_argument("--preset", choices=sorted(LLM_PRESETS.keys()), default="unsloth-qwen", help="LLM preset.")
@@ -127,6 +136,38 @@ def _add_subparsers(parser: argparse.ArgumentParser) -> None:
     setup_p.add_argument("--no-hook", action="store_true", help="Skip installing .git/hooks/pre-push.")
     setup_p.add_argument("--force", action="store_true", help="Overwrite existing config/workflow/hook files.")
 
+    point_p = sub.add_parser(
+        "point",
+        help="Point global user config (~/.config/pr-sqa) at an LLM server URL or preset so `pr-sqa` works in any git repo.",
+    )
+    point_p.add_argument("target", help="LLM base URL (e.g. http://localhost:18080/v1) or preset name.")
+    point_p.add_argument("--model", default=None, help="Optional model ID override (auto-queried from /v1/models if omitted).")
+    point_p.add_argument("--api-key", default=None, help="Optional API key stored privately in ~/.config/pr-sqa/env.")
+
+    use_p = sub.add_parser("use", help="Switch LLM preset in pr-sqa.toml (or globally with --global).")
+    use_p.add_argument("preset", choices=sorted(LLM_PRESETS.keys()), help="LLM preset name.")
+    use_p.add_argument("--repo", default=".", help="Target repository root.")
+    use_p.add_argument("--model", default=None, help="Optional custom model name override.")
+    use_p.add_argument("--base-url", default=None, help="Optional custom base URL override.")
+    use_p.add_argument("--global", dest="global_cfg", action="store_true", help="Save to global ~/.config/pr-sqa/config.toml instead of repo.")
+
+    init_p = sub.add_parser("init", help="Install pr-sqa config and CI workflow into a repository.")
+    init_p.add_argument("--repo", default=".", help="Target git repository root.")
+    init_p.add_argument("--force", action="store_true", help="Overwrite existing config/workflow files.")
+    init_p.add_argument("--no-ci", action="store_true", help="Alias for --ci none.")
+    init_p.add_argument("--ci", choices=["github", "gitlab", "both", "none"], default="github", help="CI workflow.")
+    init_p.add_argument("--with-hook", action="store_true", help="Install local .git/hooks/pre-push hook.")
+
+    doc_p = sub.add_parser("doctor", help="Check git, python, docker, config, and optional LLM readiness.")
+    doc_p.add_argument("--repo", default=".", help="Path to git repository root.")
+    doc_p.add_argument("--check-llm", action="store_true", help="Verify live LLM connectivity.")
+
+    clean_p = sub.add_parser("clean", help="Remove ephemeral PR SQA tests and temporary probes.")
+    clean_p.add_argument("--repo", default=".", help="Path to git repository root.")
+    clean_p.add_argument("--all", action="store_true", help="Also remove call-graph caches and baselines.")
+
+
+def _add_execution_parsers(sub: argparse._SubParsersAction) -> None:
     check_p = sub.add_parser("check", help="Auto-detect your changes and run PR SQA (dead-simple default).")
     _add_common_run_flags(check_p)
     check_p.add_argument("--base", default=None, help="Optional base git ref (auto-detected if omitted).")
@@ -156,19 +197,6 @@ def _add_subparsers(parser: argparse.ArgumentParser) -> None:
     hook_p.add_argument("--mock", action="store_true", help="Force mock provider.")
     hook_p.add_argument("--interactive", action="store_true", help="Prompt interactively to apply verified test patches.")
 
-    use_p = sub.add_parser("use", help="Switch LLM preset in pr-sqa.toml.")
-    use_p.add_argument("preset", choices=sorted(LLM_PRESETS.keys()), help="LLM preset name.")
-    use_p.add_argument("--repo", default=".", help="Target repository root.")
-    use_p.add_argument("--model", default=None, help="Optional custom model name override.")
-    use_p.add_argument("--base-url", default=None, help="Optional custom base URL override.")
-
-    init_p = sub.add_parser("init", help="Install pr-sqa config and CI workflow into a repository.")
-    init_p.add_argument("--repo", default=".", help="Target git repository root.")
-    init_p.add_argument("--force", action="store_true", help="Overwrite existing config/workflow files.")
-    init_p.add_argument("--no-ci", action="store_true", help="Alias for --ci none.")
-    init_p.add_argument("--ci", choices=["github", "gitlab", "both", "none"], default="github", help="CI workflow.")
-    init_p.add_argument("--with-hook", action="store_true", help="Install local .git/hooks/pre-push hook.")
-
     reply_p = sub.add_parser("reply", help="Ask a question or command (@pr-sqa) about current changes.")
     reply_p.add_argument("text", nargs="?", default=None, help="Comment or question (shortcut for --comment).")
     reply_p.add_argument("--repo", default=".", help="Path to git repository root.")
@@ -180,20 +208,18 @@ def _add_subparsers(parser: argparse.ArgumentParser) -> None:
     reply_p.add_argument("--mock", action="store_true", help="Use offline mock LLM.")
     reply_p.add_argument("--post-comment", action="store_true", help="Post reply to GitHub PR.")
 
-    doc_p = sub.add_parser("doctor", help="Check git, python, docker, config, and optional LLM readiness.")
-    doc_p.add_argument("--repo", default=".", help="Path to git repository root.")
-    doc_p.add_argument("--check-llm", action="store_true", help="Verify live LLM connectivity.")
-
-    clean_p = sub.add_parser("clean", help="Remove ephemeral PR SQA tests and temporary probes.")
-    clean_p.add_argument("--repo", default=".", help="Path to git repository root.")
-    clean_p.add_argument("--all", action="store_true", help="Also remove call-graph caches and baselines.")
-
     eval_p = sub.add_parser("eval", help="Benchmark your configured LLM (e.g. Unsloth Qwen vs API) on seeded PR bugs.")
     eval_p.add_argument("--repo", default=".", help="Path to git repository root.")
     eval_p.add_argument("--mock", action="store_true", help="Run eval using offline mock provider.")
     eval_p.add_argument("--provider", default=None, help="Override configured LLM provider.")
     eval_p.add_argument("--model", default=None, help="Override configured LLM model.")
     eval_p.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format.")
+
+
+def _add_subparsers(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="command")
+    _add_setup_parsers(sub)
+    _add_execution_parsers(sub)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -210,34 +236,47 @@ def main(argv: list[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv) or ["check"]
     args = _build_parser().parse_args(effective_argv)
 
+    if args.command == "point":
+        return _cmd_point(
+            args.target,
+            model=getattr(args, "model", None),
+            api_key=getattr(args, "api_key", None),
+        )
     if args.command == "setup":
         return _cmd_setup(args)
     if args.command == "init":
         ci_choice = "none" if args.no_ci else args.ci
-        return _cmd_init(Path(args.repo).resolve(), force=args.force, ci_provider=ci_choice, with_hook=args.with_hook)
+        repo_path = resolve_git_root(Path(args.repo)) if args.repo == "." else Path(args.repo).resolve()
+        return _cmd_init(repo_path, force=args.force, ci_provider=ci_choice, with_hook=args.with_hook)
     if args.command == "use":
-        return _cmd_use(Path(args.repo).resolve(), args.preset, model=args.model, base_url=args.base_url)
+        return _cmd_use(
+            resolve_git_root(Path(args.repo)),
+            args.preset,
+            model=args.model,
+            base_url=args.base_url,
+            is_global=bool(getattr(args, "global_cfg", False)),
+        )
     if args.command in {"view", "last"}:
-        rc, text = render_last_view(Path(args.repo).resolve(), show_tests=args.tests, show_edits=args.edits, as_json=args.json)
+        rc, text = render_last_view(resolve_git_root(Path(args.repo)), show_tests=args.tests, show_edits=args.edits, as_json=args.json)
         print(text)
         return rc
     if args.command == "apply-edits":
-        rc, msgs = apply_proposed_edits(Path(args.repo).resolve(), include_unverified=args.all)
+        rc, msgs = apply_proposed_edits(resolve_git_root(Path(args.repo)), include_unverified=args.all)
         for m in msgs:
             print(f"Applied: {m}" if rc == 0 and not m.startswith("No ") else m)
         return rc
     if args.command == "hook-run":
         stdin_text = "" if sys.stdin.isatty() else sys.stdin.read()
         return run_pre_push_hook(
-            Path(args.repo).resolve(),
+            resolve_git_root(Path(args.repo)),
             stdin_text,
             force_mock=args.mock,
             interactive=args.interactive,
         )
     if args.command == "doctor":
-        return _cmd_doctor(Path(args.repo).resolve(), check_llm=args.check_llm)
+        return _cmd_doctor(resolve_git_root(Path(args.repo)), check_llm=args.check_llm)
     if args.command == "clean":
-        return _cmd_clean(Path(args.repo).resolve(), remove_all=args.all)
+        return _cmd_clean(resolve_git_root(Path(args.repo)), remove_all=args.all)
     if args.command == "eval":
         return _cmd_eval(args)
     if args.command == "reply":
@@ -247,8 +286,75 @@ def main(argv: list[str] | None = None) -> int:
     return 2
 
 
+def _probe_models_endpoint(base_url: str, api_key: str | None = None) -> tuple[str, list[str]]:
+    """Query /v1/models (or Ollama /api/tags) to auto-detect served models and normalize base_url."""
+    clean = base_url.rstrip("/")
+    candidates = [clean] if clean.endswith("/v1") else [f"{clean}/v1", clean]
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    for cand in candidates:
+        req = urllib.request.Request(f"{cand}/models", headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            continue
+        raw_items = data.get("data") if isinstance(data, dict) else None
+        if isinstance(raw_items, list):
+            models = [str(item.get("id", "")).strip() for item in raw_items if isinstance(item, dict) and item.get("id")]
+            if models:
+                return cand, models
+
+    tags_root = clean.removesuffix("/v1")
+    try:
+        req = urllib.request.Request(f"{tags_root}/api/tags", headers={"Accept": "application/json"}, method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw_models = data.get("models") if isinstance(data, dict) else None
+        if isinstance(raw_models, list):
+            models = [str(item.get("name", "")).strip() for item in raw_models if isinstance(item, dict) and item.get("name")]
+            if models:
+                return f"{tags_root}/v1", models
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        pass
+
+    return (clean if clean.endswith("/v1") else f"{clean}/v1"), []
+
+
+def _cmd_point(target: str, model: str | None = None, api_key: str | None = None) -> int:
+    """Configure a global user-wide LLM endpoint or preset so `pr-sqa` works in any git repo."""
+    if target.startswith(("http://", "https://")):
+        norm_url, detected = _probe_models_endpoint(target, api_key=api_key)
+        provider = "ollama" if ":11434" in norm_url else "openai_compat"
+        chosen_model = model or (detected[0] if detected else LLM_PRESETS["openai"][1])
+        cfg_path = save_global_llm_config(provider, chosen_model, norm_url)
+        if api_key:
+            save_global_env_key("PR_SQA_LLM_API_KEY", api_key)
+        src_note = f"auto-detected from {norm_url}/models" if detected and not model else "configured"
+        print(f"Pointed global config ({cfg_path}) -> {provider}: {chosen_model} @ {norm_url} ({src_note})")
+        print("Now `cd` into any git repository and run `pr-sqa`!")
+        return 0
+
+    if target not in LLM_PRESETS:
+        valid = ", ".join(LLM_PRESETS)
+        print(f"Error: '{target}' is neither an http(s):// URL nor a preset ({valid})", file=sys.stderr)
+        return 2
+
+    provider, default_model, default_url, tip = LLM_PRESETS[target]
+    chosen_model = model or default_model
+    cfg_path = save_global_llm_config(provider, chosen_model, default_url)
+    if api_key:
+        env_names = _PROVIDER_KEY_ENV_MAP.get(provider, ("PR_SQA_LLM_API_KEY",))
+        save_global_env_key(env_names[0], api_key)
+    print(f"Pointed global config ({cfg_path}) -> preset '{target}' ({provider}: {chosen_model} @ {default_url})")
+    print(f"Next: {tip if not api_key else 'cd into any git repo and run `pr-sqa`!'}")
+    return 0
+
+
 def _cmd_setup(args: argparse.Namespace) -> int:
-    repo_root = Path(args.repo).resolve()
+    repo_root = resolve_git_root(Path(args.repo)) if args.repo == "." else Path(args.repo).resolve()
     _cmd_init(repo_root, force=args.force, ci_provider=args.ci, with_hook=not args.no_hook)
     _cmd_use(repo_root, args.preset, model=args.model, base_url=args.base_url)
 
@@ -267,15 +373,31 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
 
 def _auto_detect_refs(repo_root: Path) -> tuple[str, str]:
-    """Choose the smartest git diff range for local developer ergonomics."""
-    dirty = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-only", "HEAD"],
+    """Choose the smartest git diff range (dirty, untracked, single-commit, or feature branch)."""
+    porcelain = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain"],
         capture_output=True,
         text=True,
         check=False,
     )
-    if dirty.returncode == 0 and dirty.stdout.strip():
+    if porcelain.returncode == 0 and porcelain.stdout.strip():
         return "HEAD", "WORKING"
+
+    has_head_parent = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "HEAD~1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).returncode == 0
+    if not has_head_parent:
+        has_head = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode == 0
+        if has_head:
+            return EMPTY_TREE_SHA, "HEAD"
 
     branch_proc = subprocess.run(
         ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
@@ -298,10 +420,22 @@ def _auto_detect_refs(repo_root: Path) -> tuple[str, str]:
     return "HEAD~1", "HEAD"
 
 
-def _cmd_use(repo_root: Path, preset: str, model: str | None, base_url: str | None) -> int:
+def _cmd_use(
+    repo_root: Path,
+    preset: str,
+    model: str | None,
+    base_url: str | None,
+    is_global: bool = False,
+) -> int:
     provider, default_model, default_url, tip = LLM_PRESETS[preset]
     chosen_model = model or default_model
     chosen_url = base_url or default_url
+
+    if is_global:
+        cfg_path = save_global_llm_config(provider, chosen_model, chosen_url)
+        print(f"Switched global {cfg_path} -> preset '{preset}' ({provider}: {chosen_model} @ {chosen_url})")
+        print(f"Next: {tip}")
+        return 0
 
     cfg_path = repo_root / "pr-sqa.toml"
     if not cfg_path.exists():
@@ -324,7 +458,7 @@ def _replace_toml_key(content: str, key: str, value: str) -> str:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
-    repo_root = Path(args.repo).resolve()
+    repo_root = resolve_git_root(Path(args.repo))
     cfg = load_config(repo_root)
     if args.mock:
         cfg.llm.provider = "mock"
@@ -345,7 +479,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 
 
 def _cmd_reply(args: argparse.Namespace) -> int:
-    repo_root = Path(args.repo).resolve()
+    repo_root = resolve_git_root(Path(args.repo))
     cfg_path = Path(args.config).resolve() if args.config else None
     cfg = load_config(repo_root, cfg_path)
     if args.mock:
@@ -377,7 +511,13 @@ def _cmd_reply(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace, is_check: bool = False) -> int:
-    repo_root = Path(args.repo).resolve()
+    repo_root = resolve_git_root(Path(args.repo))
+    if not (repo_root / ".git").exists():
+        print(
+            f"Error: '{repo_root}' is not inside a git repository. `cd` into a git repo or pass --repo <path>.",
+            file=sys.stderr,
+        )
+        return 2
     cfg_path = Path(args.config).resolve() if args.config else None
     cfg = load_config(repo_root, cfg_path)
     if args.mock:
@@ -410,7 +550,13 @@ def _cmd_run(args: argparse.Namespace, is_check: bool = False) -> int:
         auto_base, auto_head = _auto_detect_refs(repo_root)
         base_ref = args.base or auto_base
         head_ref = args.head or auto_head
-        print(f"[pr-sqa] Checking diff {base_ref}..{head_ref} with {cfg.llm.provider} ({cfg.llm.model})", file=sys.stderr)
+        suite_note = f" + {len(cfg.runner.path_suites)} sub-suites" if cfg.runner.path_suites else ""
+        tests_note = f"{cfg.runner.unit_test_cmd or 'auto-skip'}{suite_note}"
+        print(
+            f"[pr-sqa] {repo_root.name} ({base_ref}..{head_ref}) | "
+            f"llm={cfg.llm.provider}:{cfg.llm.model} | tests={tests_note}",
+            file=sys.stderr,
+        )
     else:
         base_ref = args.base or "HEAD~1"
         head_ref = args.head or "HEAD"
@@ -468,18 +614,9 @@ def _cmd_clean(repo_root: Path, remove_all: bool = False) -> int:
 
 def _detect_stack(repo_root: Path) -> tuple[str, str]:
     """Best-effort detection of test command and container base image."""
-    pyproject = repo_root / "pyproject.toml"
-    if (repo_root / "pytest.ini").exists() or (
-        pyproject.exists() and "pytest" in pyproject.read_text(encoding="utf-8", errors="ignore")
-    ):
-        return "pytest", "python:3.12-slim"
-    if (repo_root / "package.json").exists():
-        return "npm test", "node:22-slim"
-    if (repo_root / "go.mod").exists():
-        return "go test ./...", "golang:1.23"
-    if (repo_root / "Cargo.toml").exists():
-        return "cargo test", "rust:1.83-slim"
-    return "python3 -m unittest discover -s tests", "pr-sqa-runner:latest"
+    profile = detect_repo_profile(repo_root)
+    cmd = profile.unit_test_cmd or profile.default_unit_cmd or "python3 -m unittest discover -s tests"
+    return cmd, profile.docker_image
 
 
 def _cmd_init(repo_root: Path, force: bool, ci_provider: str, with_hook: bool) -> int:
@@ -576,6 +713,14 @@ def _cmd_doctor(repo_root: Path, check_llm: bool = False) -> int:
     for name, ok in checks.items():
         status = "OK" if ok else "MISSING"
         print(f"[{status}] {name}")
+    global_cfg = get_global_config_dir() / "config.toml"
+    profile = detect_repo_profile(repo_root)
+    print(f"[INFO] git_root: {repo_root}")
+    print(f"[INFO] global_config: {global_cfg} ({'exists' if global_cfg.exists() else 'not set'})")
+    print(
+        f"[INFO] detected_stack: {profile.stack_name} "
+        f"cmd={profile.unit_test_cmd or '(none)'} suites={len(profile.path_suites)}"
+    )
     llama_server_path, unsloth_models = _detect_local_unsloth()
     if llama_server_path or unsloth_models:
         print(f"[INFO] unsloth_local: server={'yes' if llama_server_path else 'no'} models={unsloth_models[:5]}")

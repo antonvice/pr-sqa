@@ -16,7 +16,29 @@ Imagine a careful robot QA helper that checks every code change before a senior 
 4. **Finally, it posts one clean, pragmatic report:**
    - If tests pass and there are no real bugs/security leaks, it says **PASS**! Style and speed tips stay as friendly non-blocking notes so nobody gets stuck over nitpicks.
 
-## Dead-Simple Pre-Push + Post-Push Workflow
+## Install Once, Point Once, Run Anywhere (Zero Config)
+
+```bash
+# 1. Install once globally
+pip install -e /path/to/pr-sqa   # or: pip install "git+https://github.com/antonvice/pr-sqa.git"
+
+# 2. Point once at your LLM server or cloud API (auto-queries /v1/models & saves to ~/.config/pr-sqa/)
+pr-sqa point http://localhost:18080/v1
+# Or point to a preset / API key:
+# pr-sqa point gemini --api-key "AIza..."
+# pr-sqa point openai --api-key "sk-..."
+
+# 3. `cd` into ANY git repository (or nested subdir) across Python, Node/TS, Go, Rust, Java, .NET, Ruby, PHP, or monorepos — and run:
+cd ~/any-project
+pr-sqa
+```
+
+What happens automatically with zero per-repo files needed:
+- **Resolves git root** even if invoked inside a nested subdirectory (`packages/api/`).
+- **Auto-detects runtime & test runner** (`.venv/bin`, `uv`, `poetry`, `pytest`, `unittest`, `pnpm`/`yarn`/`bun`/`npm`, `go test ./...`, `cargo test`, Maven/Gradle, `dotnet test`, RSpec/PHPUnit), **monorepo `path_suites`**, and **zero-test repos** (skips gracefully + synthesizes smoke tests).
+- **Auto-detects diff scope**: tracked changes + **untracked new files** (`HEAD..WORKING`), **single-commit repos** (`EMPTY_TREE..HEAD`), or feature branch vs `main`.
+
+## Dead-Simple Pre-Push + Post-Push Repo Setup
 
 ```bash
 # 1. One-command setup (config + pre-push hook + GitHub PR CI)
@@ -65,6 +87,7 @@ Imagine a careful robot QA helper that checks every code change before a senior 
 - [x] **OpenAPI & Protobuf Breaking-Contract Checker:** deterministic `CONTRACT-PROTO-BREAKING` & `CONTRACT-OPENAPI-BREAKING` schema diffing
 - [x] **Interactive Pre-Push Test Apply Prompt:** `pr-sqa hook-run --interactive` to accept verified patches interactively on push
 - [x] **Optional `tree-sitter` Extra + Cloud API Suite:** `pip install "pr-sqa[polyglot]"` + first-class `gemini`, `openai`, `togetherai`, and `claude` adapters
+- [x] **Universal Zero-Config Portability (v0.3.0):** `pr-sqa point <url|preset>`, global `~/.config/pr-sqa/` layering, git root resolution from nested subdirs, polyglot + monorepo stack detection, `.venv`/Node PATH injection, untracked + single-commit diffs, and zero-test repo resilience
 - [ ] **Linear / Jira Native API Adapters:** auto-fetch ticket descriptions directly from Linear/Jira REST APIs alongside GitHub Issues
 
 ## Project Layout
@@ -81,12 +104,12 @@ pr-sqa/
 ├── pr-sqa.toml                    # Configuration (pre-configured for local Unsloth Qwen)
 ├── pyproject.toml                 # Package & CLI (`pr-sqa`)
 ├── src/pr_sqa/
-│   ├── cli.py                     # CLI: `setup`, `check`, `view`, `apply-edits`, `eval`, `run`, `reply`, `doctor`, `clean`
+│   ├── cli.py                     # CLI: `point`, `setup`, `check`, `view`, `apply-edits`, `eval`, `run`, `reply`, `doctor`, `clean`
 │   ├── hooks.py                   # Pre-push hook range resolver, artifact viewer, patch applicator
-│   ├── config.py                  # .env + TOML config loader
+│   ├── config.py                  # Global (~/.config/pr-sqa) + repo .env/TOML config loader
 │   ├── models.py                  # Typed stage contracts
 │   ├── templates.py               # Embedded GitHub/GitLab CI, TOML & pre-push hook templates
-│   ├── context/                   # Diff parser, cached call graph, static/risk/dependency engine, collector
+│   ├── context/                   # Diff parser, universal stack detector, cached call graph, static/risk/dependency engine, collector
 │   ├── llm/                       # Cached model-agnostic LLM adapter + read-only repo tools
 │   └── pipeline/                  # Analyzer, test synth/repair, runner, coverage, evals, responder, reporter/SARIF
 └── tests/                         # Unit & end-to-end tests

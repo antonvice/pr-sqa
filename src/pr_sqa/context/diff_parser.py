@@ -13,7 +13,9 @@ _DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@\s*(.*)$")
 
 
-def _is_ignored(path: str, ignore_patterns: list[str]) -> bool:
+def _is_ignored(path: str, ignore_patterns: list[str] | None) -> bool:
+    if not ignore_patterns:
+        return False
     name = Path(path).name
     return any(
         fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(name, pat)
@@ -90,24 +92,103 @@ def parse_unified_diff(
     return DiffBundle(base_ref=base_ref, head_ref=head_ref, files=files, raw_diff=raw_diff)
 
 
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def resolve_git_root(start: Path) -> Path:
+    """Resolve the enclosing git repository root from any nested subdirectory."""
+    resolved = start.resolve()
+    probe = resolved if resolved.is_dir() else resolved.parent
+    if not probe.exists():
+        return resolved
+    proc = subprocess.run(
+        ["git", "-C", str(probe), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return Path(proc.stdout.strip()).resolve()
+    return probe
+
+
+def _synthesize_untracked_diffs(
+    repo_root: Path,
+    existing_raw: str,
+    ignore_paths: list[str] | None,
+) -> str:
+    """Synthesize unified diff hunks for untracked non-ignored text files."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return ""
+    blocks: list[str] = []
+    for rel in proc.stdout.splitlines():
+        rel_clean = rel.strip()
+        if not rel_clean or _is_ignored(rel_clean, ignore_paths):
+            continue
+        if f"b/{rel_clean}\n" in existing_raw:
+            continue
+        fpath = repo_root / rel_clean
+        if not fpath.is_file() or fpath.stat().st_size > 200_000:
+            continue
+        raw_bytes = fpath.read_bytes()
+        if b"\x00" in raw_bytes[:4096]:
+            continue
+        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+        header = (
+            f"diff --git a/{rel_clean} b/{rel_clean}\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            f"+++ b/{rel_clean}\n"
+        )
+        if not lines:
+            blocks.append(header + "@@ -0,0 +0,0 @@\n")
+        else:
+            hunk = f"@@ -0,0 +1,{len(lines)} @@\n" + "\n".join(f"+{ln}" for ln in lines) + "\n"
+            blocks.append(header + hunk)
+    return "".join(blocks)
+
+
 def collect_git_diff(
     repo_root: Path,
     base_ref: str,
     head_ref: str,
     ignore_paths: list[str] | None = None,
 ) -> DiffBundle:
-    """Run git diff deterministically, preferring PR merge-base diffs (`...`)."""
+    """Run git diff deterministically, handling nested worktrees, untracked files, and single-commit repos."""
     if head_ref == "WORKING":
-        cmd = ["git", "-C", str(repo_root), "diff", "--unified=3", base_ref]
+        has_base = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", base_ref],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode == 0
+        cmd = (
+            ["git", "-C", str(repo_root), "diff", "--unified=3", base_ref]
+            if has_base
+            else ["git", "-C", str(repo_root), "diff", "--cached", "--unified=3", EMPTY_TREE_SHA]
+        )
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         raw = proc.stdout if proc.returncode == 0 else ""
-        return parse_unified_diff(raw, base_ref=base_ref, head_ref=head_ref, ignore_paths=ignore_paths)
+        untracked = _synthesize_untracked_diffs(repo_root, raw, ignore_paths)
+        combined = f"{raw}\n{untracked}" if raw and untracked else (raw or untracked)
+        return parse_unified_diff(combined, base_ref=base_ref, head_ref=head_ref, ignore_paths=ignore_paths)
 
-    candidates = [
-        ["git", "-C", str(repo_root), "diff", "--unified=3", f"{base_ref}...{head_ref}"],
-        ["git", "-C", str(repo_root), "diff", "--unified=3", f"{base_ref}..{head_ref}"],
-        ["git", "-C", str(repo_root), "diff", "--unified=3", "HEAD"],
-    ]
+    candidates = (
+        [["git", "-C", str(repo_root), "diff", "--unified=3", EMPTY_TREE_SHA, head_ref]]
+        if base_ref == EMPTY_TREE_SHA
+        else [
+            ["git", "-C", str(repo_root), "diff", "--unified=3", f"{base_ref}...{head_ref}"],
+            ["git", "-C", str(repo_root), "diff", "--unified=3", f"{base_ref}..{head_ref}"],
+            ["git", "-C", str(repo_root), "diff", "--unified=3", EMPTY_TREE_SHA, head_ref],
+            ["git", "-C", str(repo_root), "diff", "--unified=3", "HEAD"],
+        ]
+    )
     raw = ""
     for cmd in candidates:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
